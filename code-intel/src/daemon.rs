@@ -14,9 +14,9 @@ use crate::selector::Selector;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ pub const POOL_COLD_START_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// A quiet pooled server is reaped instead of retaining unbounded workspace RSS.
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// `is_dir` is a stat per pooled entry and the accept loop ticks every 50ms.
+const EVICT_INTERVAL: Duration = Duration::from_secs(1);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 static DAEMON_RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -50,6 +52,7 @@ pub fn serve() -> Result<(), String> {
     let listener = bind_listener(&path)?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut pool = Pool::default();
+    let mut last_evict = Instant::now();
 
     while DAEMON_RUNNING.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -59,7 +62,10 @@ pub fn serve() -> Result<(), String> {
             }
             Err(e) => return Err(format!("daemon accept failed: {e}")),
         }
-        pool.evict_idle();
+        if last_evict.elapsed() >= EVICT_INTERVAL {
+            last_evict = Instant::now();
+            pool.evict(last_evict);
+        }
     }
     drop(pool); // Client::Drop kills and reaps every server process group.
     let _ = std::fs::remove_file(path);
@@ -161,6 +167,57 @@ pub fn try_run(
     Ok(None)
 }
 
+/// Release every pooled server for `root`. No reachable daemon means nothing is
+/// pooled, which is success rather than an error.
+pub fn close_workspace(root: &str) -> Result<Value, String> {
+    // The root may already be deleted, so make it absolute without touching disk.
+    let root = if Path::new(root).is_absolute() {
+        root.to_string()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(root)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let none = json!({"closed": 0, "root": root, "daemon": false});
+    let Ok(mut stream) = UnixStream::connect(socket_path()) else {
+        return Ok(none);
+    };
+    stream
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(SOCKET_TIMEOUT)))
+        .map_err(|e| e.to_string())?;
+    let request = json!({
+        "op": "close", "root": root,
+        "protocol": env!("CARGO_PKG_VERSION"), "build": BUILD_ID,
+    });
+    write_frame(&mut stream, &request)?;
+    let response = read_frame(stream)?;
+    if response.get("ok") == Some(&Value::Bool(true)) {
+        return response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "daemon returned a successful response without a result".to_string());
+    }
+    let error = response
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("daemon returned an unrecognized response");
+    if error.starts_with("daemon request missing 'kind'") {
+        return Err(
+            "the running daemon predates `close`; restart it (pkill -f 'rosslabs-lsp daemon') and retry"
+                .to_string(),
+        );
+    }
+    if error.starts_with(STALE_BUILD) {
+        // The old daemon is exiting and its pool dies with it.
+        replace_stale_daemon();
+        return Ok(none);
+    }
+    Err(error.to_string())
+}
+
 fn replace_stale_daemon() {
     for _ in 0..40 {
         if UnixStream::connect(socket_path()).is_err() {
@@ -198,19 +255,7 @@ fn bind_listener(path: &PathBuf) -> Result<UnixListener, String> {
 fn handle_connection(stream: UnixStream, pool: &mut Pool) {
     let response = match stream.try_clone() {
         Ok(input) => match read_frame(input) {
-            Ok(request) => match request_to_query(&request) {
-                Ok((kind, file, sel, raw, root, command)) => pool
-                    .run(kind, &file, &sel, &root, &command, raw)
-                    .map(|result| json!({"ok": true, "result": result}))
-                    .unwrap_or_else(|error| json!({"ok": false, "error": error})),
-                Err(error) => {
-                    if error.starts_with(STALE_BUILD) {
-                        // Stop after replying: this process runs outdated code.
-                        DAEMON_RUNNING.store(false, Ordering::Relaxed);
-                    }
-                    json!({"ok": false, "error": error})
-                }
-            },
+            Ok(request) => handle_request(&request, pool),
             Err(error) => json!({"ok": false, "error": error}),
         },
         Err(error) => json!({"ok": false, "error": error.to_string()}),
@@ -219,9 +264,78 @@ fn handle_connection(stream: UnixStream, pool: &mut Pool) {
     let _ = write_frame(&mut stream, &response);
 }
 
+fn handle_request(request: &Value, pool: &mut Pool) -> Value {
+    let outcome = request_op(request).and_then(|op| match op {
+        "close" => parse_close(request).map(|root| {
+            let closed = pool.close_root(&root);
+            json!({"ok": true, "result": {"closed": closed, "root": root}})
+        }),
+        _ => request_to_query(request).map(|(kind, file, sel, raw, root, command)| {
+            pool.run(kind, &file, &sel, &root, &command, raw)
+                .map(|result| json!({"ok": true, "result": result}))
+                .unwrap_or_else(|error| json!({"ok": false, "error": error}))
+        }),
+    });
+    outcome.unwrap_or_else(|error| {
+        if error.starts_with(STALE_BUILD) {
+            // Stop after replying: this process runs outdated code.
+            DAEMON_RUNNING.store(false, Ordering::Relaxed);
+        }
+        json!({"ok": false, "error": error})
+    })
+}
+
+/// Absent `op` is a query so clients that predate `close` keep working.
+fn request_op(request: &Value) -> Result<&str, String> {
+    match request.get("op") {
+        None => Ok("query"),
+        Some(op) => match op.as_str() {
+            Some(op @ ("query" | "close")) => Ok(op),
+            _ => Err(format!(
+                "daemon request has unknown op '{}'",
+                op.as_str().map_or_else(|| op.to_string(), str::to_string)
+            )),
+        },
+    }
+}
+
+fn parse_close(request: &Value) -> Result<String, String> {
+    check_peer(request)?;
+    request
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "daemon request missing 'root'".to_string())
+}
+
+fn check_peer(request: &Value) -> Result<(), String> {
+    let peer = request
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if peer != env!("CARGO_PKG_VERSION") {
+        return Err(format!(
+            "daemon is version {} but the client is {peer}; restart the daemon",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    // Same version, different sources: a rebuilt client reached a daemon still
+    // running the previous binary. Clients that predate the field send none;
+    // serving them avoids a restart loop while old sessions drain.
+    if let Some(build) = request.get("build").and_then(Value::as_str) {
+        if build != BUILD_ID {
+            return Err(format!(
+                "{STALE_BUILD}: daemon is {BUILD_ID}, client is {build}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn request_to_query(
     request: &Value,
 ) -> Result<(Kind, String, Selector, bool, String, String), String> {
+    check_peer(request)?;
     let field = |name: &str| {
         request
             .get(name)
@@ -248,24 +362,6 @@ fn request_to_query(
         None => Selector::Whole,
     };
     let raw = request.get("raw").and_then(Value::as_bool).unwrap_or(false);
-    let peer = request
-        .get("protocol")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if peer != env!("CARGO_PKG_VERSION") {
-        return Err(format!(
-            "daemon is version {} but the client is {peer}; restart the daemon",
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
-    // Same version, different sources: a rebuilt client reached a daemon still
-    // running the previous binary. Clients that predate the field send none;
-    // serving them avoids a restart loop while old sessions drain.
-    if let Some(build) = request.get("build").and_then(Value::as_str) {
-        if build != BUILD_ID {
-            return Err(format!("{STALE_BUILD}: daemon is {BUILD_ID}, client is {build}"));
-        }
-    }
     Ok((
         kind,
         field("file")?.to_string(),
@@ -284,6 +380,7 @@ struct PoolKey {
 
 struct Entry {
     client: Client,
+    root_id: Option<(u64, u64)>,
     last_used: Instant,
 }
 
@@ -316,6 +413,7 @@ impl Pool {
                 key.clone(),
                 Entry {
                     client,
+                    root_id: dir_id(root),
                     last_used: Instant::now(),
                 },
             );
@@ -335,11 +433,39 @@ impl Pool {
         result
     }
 
-    fn evict_idle(&mut self) {
-        let now = Instant::now();
+    fn evict(&mut self, now: Instant) {
         self.entries
-            .retain(|_, entry| now.duration_since(entry.last_used) < SERVER_IDLE_TIMEOUT);
+            .retain(|key, entry| keep_entry(&key.root, entry.root_id, entry.last_used, now));
     }
+
+    /// Drop every server for `root`. Canonical comparison catches symlinked or
+    /// differently spelled paths; a deleted root falls back to string equality.
+    fn close_root(&mut self, root: &str) -> usize {
+        let wanted = std::fs::canonicalize(root).ok();
+        let before = self.entries.len();
+        self.entries.retain(|key, _| {
+            let same = key.root == root
+                || wanted.is_some()
+                    && std::fs::canonicalize(&key.root).ok().as_ref() == wanted.as_ref();
+            !same
+        });
+        before - self.entries.len()
+    }
+}
+
+/// `(dev, inode)` of a directory, or `None` if it is missing or not a directory.
+fn dir_id(path: &str) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+/// A server whose workspace was deleted (e.g. a test tempdir) is useless and
+/// would otherwise hold a cwd inside the dead directory until the idle timeout.
+/// Existence alone is not enough: sourcekit-lsp recreates `.build` inside a
+/// deleted root, so the path reappears. A new inode means a different directory.
+fn keep_entry(root: &str, root_id: Option<(u64, u64)>, last_used: Instant, now: Instant) -> bool {
+    now.duration_since(last_used) < SERVER_IDLE_TIMEOUT
+        && dir_id(root).is_some_and(|current| root_id.is_none_or(|id| id == current))
 }
 
 fn write_frame(stream: &mut UnixStream, frame: &Value) -> Result<(), String> {
@@ -459,7 +585,82 @@ mod tests {
         let mut pool = Pool::default();
         // No Client is needed to prove the timestamp-based eviction policy.
         assert!(pool.entries.is_empty());
-        pool.evict_idle();
+        pool.evict(Instant::now());
         assert!(pool.entries.is_empty());
+    }
+
+    #[test]
+    fn keep_entry_requires_a_live_root_and_recent_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "rosslabs-lsp-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        let last = Instant::now();
+        let id = dir_id(root);
+        assert!(id.is_some());
+        assert!(keep_entry(root, id, last, last));
+        assert!(
+            keep_entry(root, None, last, last),
+            "unknown id is not judged"
+        );
+        let late = last + SERVER_IDLE_TIMEOUT + Duration::from_secs(1);
+        assert!(!keep_entry(root, id, last, late), "idle past the timeout");
+        // Hold a sibling so the freed inode cannot be reused by the recreation.
+        let sibling = dir.with_extension("hold");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            !keep_entry(root, id, last, last),
+            "recreated dir is a new inode"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!keep_entry(root, id, last, last), "deleted root is reaped");
+        std::fs::remove_dir_all(&sibling).unwrap();
+    }
+
+    #[test]
+    fn version_mismatch_is_reported_before_missing_fields() {
+        let err = request_to_query(&json!({"protocol": "0.0.1-old"})).unwrap_err();
+        assert!(err.contains("restart the daemon"), "got: {err}");
+    }
+
+    #[test]
+    fn close_request_is_version_gated_like_a_query() {
+        let base = json!({"op": "close", "root": "/tmp/x"});
+        let mut old = base.clone();
+        old["protocol"] = json!("0.0.1-old");
+        assert!(parse_close(&old)
+            .unwrap_err()
+            .contains("restart the daemon"));
+        let mut stale = base.clone();
+        stale["protocol"] = json!(env!("CARGO_PKG_VERSION"));
+        stale["build"] = json!("0.1.0+0000000000000000");
+        assert!(parse_close(&stale).unwrap_err().starts_with(STALE_BUILD));
+        let mut ok = base;
+        ok["protocol"] = json!(env!("CARGO_PKG_VERSION"));
+        assert_eq!(parse_close(&ok).unwrap(), "/tmp/x");
+    }
+
+    #[test]
+    fn op_dispatch_defaults_to_query_and_rejects_unknown() {
+        assert_eq!(request_op(&json!({})).unwrap(), "query");
+        assert_eq!(request_op(&json!({"op": "query"})).unwrap(), "query");
+        assert_eq!(request_op(&json!({"op": "close"})).unwrap(), "close");
+        assert_eq!(
+            request_op(&json!({"op": "frob"})).unwrap_err(),
+            "daemon request has unknown op 'frob'"
+        );
+    }
+
+    #[test]
+    fn closing_an_empty_pool_closes_nothing() {
+        assert_eq!(Pool::default().close_root("/nonexistent/root"), 0);
     }
 }

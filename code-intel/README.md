@@ -185,7 +185,8 @@ on this host, repeated `refs` against a Rust workspace:
 
 Only servers whose measured cold start exceeds a threshold are pooled — `ty` at 0.06s
 is not, and bypasses the daemon entirely rather than paying a socket round-trip for
-nothing. Servers idle out after 5 minutes.
+nothing. Servers idle out after 5 minutes, are reaped within about a second once their
+workspace root is deleted, and `rosslabs-lsp close <root>` releases them immediately.
 
 The daemon is a latency optimization and never a behavior change: both paths run the
 same `run_with_client`, and output parity is checked rather than assumed. If the socket

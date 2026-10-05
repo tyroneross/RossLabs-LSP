@@ -21,6 +21,7 @@ USAGE
   rosslabs-lsp <query> <file>[:<line>:<column>]
   rosslabs-lsp mcp
   rosslabs-lsp daemon
+  rosslabs-lsp close <workspace-root>
   rosslabs-lsp doctor
   rosslabs-lsp compat record <registry.json> <record.json>
   rosslabs-lsp compat sections
@@ -45,6 +46,7 @@ EXAMPLES
 MODES
   mcp       serve the same queries over MCP stdio (for Claude Code, Codex, ...)
   daemon    keep eligible language servers warm over a local Unix socket
+  close     release pooled language servers for a workspace root
 
 The legacy code-intel command remains available as a compatibility alias.
 Output is JSON on stdout. Errors go to stderr with a non-zero exit.
@@ -85,6 +87,10 @@ fn run_as(invoked_as: &str, args: &[String]) -> Result<String, String> {
             daemon::serve()?;
             Ok(String::new())
         }
+        "close" => {
+            let root = args.get(1).ok_or("missing <root>")?;
+            pretty(&daemon::close_workspace(root)?)
+        }
         "doctor" => pretty(&query::doctor()),
         "compat" => pretty(&compat::cli(&args[1..])?),
         verb => {
@@ -115,6 +121,11 @@ mod tests {
     fn help_and_version_use_the_rosslabs_lsp_name() {
         assert!(run(&["--help".into()]).unwrap().contains("RossLabs LSP"));
         assert_eq!(run(&["--version".into()]).unwrap(), "rosslabs-lsp 0.1.0");
+    }
+
+    #[test]
+    fn close_requires_a_root() {
+        assert_eq!(run(&["close".into()]).unwrap_err(), "missing <root>");
     }
 
     #[test]
