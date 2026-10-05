@@ -21,6 +21,7 @@ USAGE
   rosslabs-lsp <query> <file>[:<line>:<column>]
   rosslabs-lsp mcp
   rosslabs-lsp daemon
+  rosslabs-lsp close <root>
   rosslabs-lsp doctor
   rosslabs-lsp compat record <registry.json> <record.json>
   rosslabs-lsp compat sections
@@ -45,6 +46,7 @@ EXAMPLES
 MODES
   mcp       serve the same queries over MCP stdio (for Claude Code, Codex, ...)
   daemon    keep eligible language servers warm over a local Unix socket
+  close     stop pooled language servers for a workspace root (and nested roots)
 
 The legacy code-intel command remains available as a compatibility alias.
 Output is JSON on stdout. Errors go to stderr with a non-zero exit.
@@ -85,6 +87,9 @@ fn run_as(invoked_as: &str, args: &[String]) -> Result<String, String> {
             daemon::serve()?;
             Ok(String::new())
         }
+        "close" => pretty(&daemon::close_workspace(
+            args.get(1).ok_or("missing <root>")?,
+        )?),
         "doctor" => pretty(&query::doctor()),
         "compat" => pretty(&compat::cli(&args[1..])?),
         verb => {
@@ -136,6 +141,12 @@ mod tests {
     fn point_query_without_position_is_rejected() {
         let err = run(&["def".into(), "src/main.rs".into()]).unwrap_err();
         assert!(err.contains("needs a symbol or position"), "got: {err}");
+    }
+
+    #[test]
+    fn close_requires_a_root() {
+        let err = run(&["close".into()]).unwrap_err();
+        assert!(err.contains("missing <root>"), "got: {err}");
     }
 
     #[test]

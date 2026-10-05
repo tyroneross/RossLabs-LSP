@@ -6,6 +6,9 @@
 //! The wire protocol is one compact JSON request and response per Unix-socket
 //! connection. It is intentionally private: clients fall back to direct spawn
 //! whenever the socket is absent, stale, or speaks an incompatible protocol.
+//! A second request shape, `{"op": "close", "root": ...}`, lets a client release
+//! a finished workspace's servers; servers are also reaped when their root is
+//! deleted or after the idle timeout.
 
 use crate::lsp::Client;
 use crate::query::{self, Kind};
@@ -16,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,7 @@ use std::time::{Duration, Instant};
 pub const POOL_COLD_START_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// A quiet pooled server is reaped instead of retaining unbounded workspace RSS.
+/// Servers are also reaped as soon as their root directory is deleted.
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 static DAEMON_RUNNING: AtomicBool = AtomicBool::new(true);
@@ -59,7 +63,7 @@ pub fn serve() -> Result<(), String> {
             }
             Err(e) => return Err(format!("daemon accept failed: {e}")),
         }
-        pool.evict_idle();
+        pool.evict();
     }
     drop(pool); // Client::Drop kills and reaps every server process group.
     let _ = std::fs::remove_file(path);
@@ -161,6 +165,39 @@ pub fn try_run(
     Ok(None)
 }
 
+/// Tell a running daemon a workspace is finished so its servers stop now rather
+/// than at the idle timeout. Never spawns a daemon: no socket means nothing to
+/// close.
+pub fn close_workspace(root: &str) -> Result<Value, String> {
+    let mut abs = PathBuf::from(root);
+    if abs.is_relative() {
+        abs = std::env::current_dir()
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?
+            .join(abs);
+    }
+    let Ok(mut stream) = UnixStream::connect(socket_path()) else {
+        return Ok(json!({"daemon": false, "closed": 0}));
+    };
+    stream
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(SOCKET_TIMEOUT)))
+        .map_err(|e| e.to_string())?;
+    write_frame(
+        &mut stream,
+        &json!({"op": "close", "root": abs.to_string_lossy()}),
+    )?;
+    let response = read_frame(stream)?;
+    if response.get("ok") == Some(&Value::Bool(true)) {
+        let closed = response["result"]["closed"].as_u64().unwrap_or(0);
+        return Ok(json!({"daemon": true, "closed": closed}));
+    }
+    Err(response
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("daemon close failed")
+        .to_string())
+}
+
 fn replace_stale_daemon() {
     for _ in 0..40 {
         if UnixStream::connect(socket_path()).is_err() {
@@ -198,6 +235,12 @@ fn bind_listener(path: &PathBuf) -> Result<UnixListener, String> {
 fn handle_connection(stream: UnixStream, pool: &mut Pool) {
     let response = match stream.try_clone() {
         Ok(input) => match read_frame(input) {
+            Ok(request) if request.get("op").and_then(Value::as_str).is_some() => {
+                let op = request["op"].as_str().unwrap_or_default();
+                handle_op(&request, op, pool)
+                    .map(|result| json!({"ok": true, "result": result}))
+                    .unwrap_or_else(|error| json!({"ok": false, "error": error}))
+            }
             Ok(request) => match request_to_query(&request) {
                 Ok((kind, file, sel, raw, root, command)) => pool
                     .run(kind, &file, &sel, &root, &command, raw)
@@ -263,7 +306,9 @@ fn request_to_query(
     // serving them avoids a restart loop while old sessions drain.
     if let Some(build) = request.get("build").and_then(Value::as_str) {
         if build != BUILD_ID {
-            return Err(format!("{STALE_BUILD}: daemon is {BUILD_ID}, client is {build}"));
+            return Err(format!(
+                "{STALE_BUILD}: daemon is {BUILD_ID}, client is {build}"
+            ));
         }
     }
     Ok((
@@ -335,10 +380,62 @@ impl Pool {
         result
     }
 
-    fn evict_idle(&mut self) {
+    /// Drop idle servers and servers whose workspace no longer exists.
+    fn evict(&mut self) {
         let now = Instant::now();
         self.entries
-            .retain(|_, entry| now.duration_since(entry.last_used) < SERVER_IDLE_TIMEOUT);
+            .retain(|key, entry| !should_evict(&key.root, entry.last_used, now));
+    }
+
+    /// Drop every server rooted at `root` or below it; returns how many.
+    fn close(&mut self, root: &str) -> usize {
+        let mut targets = vec![root.trim_end_matches('/').to_string()];
+        if let Ok(real) = std::fs::canonicalize(root) {
+            let real = real.to_string_lossy().into_owned();
+            if !targets.contains(&real) {
+                targets.push(real);
+            }
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|key, _| !root_matches(&key.root, &targets));
+        before - self.entries.len()
+    }
+}
+
+/// A deleted workspace (e.g. a test tempdir) leaves its server running with a
+/// dead cwd, so a missing root evicts just like idleness does.
+fn should_evict(root: &str, last_used: Instant, now: Instant) -> bool {
+    now.duration_since(last_used) >= SERVER_IDLE_TIMEOUT || !Path::new(root).is_dir()
+}
+
+/// Nested workspaces match too: closing a parent closes its children. The
+/// `/` separator keeps `/a/b` from matching the sibling `/a/bc`.
+fn root_matches(entry_root: &str, targets: &[String]) -> bool {
+    targets.iter().any(|target| {
+        entry_root == target
+            || entry_root
+                .strip_prefix(target.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Non-query daemon operations. They bypass version gating: closing is safe for
+/// any build, and the daemon holding a leaked server may predate this one.
+fn handle_op(request: &Value, op: &str, pool: &mut Pool) -> Result<Value, String> {
+    match op {
+        "close" => {
+            let root = request
+                .get("root")
+                .and_then(Value::as_str)
+                .ok_or("daemon close request missing 'root'")?;
+            // Closing "/" or "" would drop every pooled server, never intended.
+            if root.trim_end_matches('/').is_empty() {
+                return Err("daemon close request needs a non-root 'root'".to_string());
+            }
+            Ok(json!({"closed": pool.close(root)}))
+        }
+        other => Err(format!("unknown daemon op '{other}'")),
     }
 }
 
@@ -455,11 +552,57 @@ mod tests {
     }
 
     #[test]
-    fn idle_eviction_drops_old_entries() {
+    fn eviction_drops_entries_whose_root_is_gone() {
+        let now = Instant::now();
+        assert!(should_evict(
+            "/nonexistent/rosslabs-lsp-test-root",
+            now,
+            now
+        ));
+    }
+
+    #[test]
+    fn eviction_keeps_fresh_entries_with_a_live_root() {
+        let now = Instant::now();
+        let root = std::env::temp_dir();
+        assert!(!should_evict(root.to_str().unwrap(), now, now));
+    }
+
+    #[test]
+    fn eviction_drops_idle_entries_even_with_a_live_root() {
+        let last_used = Instant::now();
+        let now = last_used + SERVER_IDLE_TIMEOUT + Duration::from_secs(1);
+        let root = std::env::temp_dir();
+        assert!(should_evict(root.to_str().unwrap(), last_used, now));
+    }
+
+    #[test]
+    fn root_matching_covers_exact_and_nested_but_not_sibling_prefixes() {
+        let targets = vec!["/a/b".to_string()];
+        assert!(root_matches("/a/b", &targets));
+        assert!(root_matches("/a/b/c", &targets));
+        assert!(!root_matches("/a/bc", &targets));
+        assert!(!root_matches("/a", &targets));
+    }
+
+    #[test]
+    fn close_request_without_a_usable_root_is_an_error() {
         let mut pool = Pool::default();
-        // No Client is needed to prove the timestamp-based eviction policy.
-        assert!(pool.entries.is_empty());
-        pool.evict_idle();
-        assert!(pool.entries.is_empty());
+        for req in [json!({"op": "close"}), json!({"op": "close", "root": 3})] {
+            let err = handle_op(&req, "close", &mut pool).unwrap_err();
+            assert!(err.contains("missing 'root'"), "got: {err}");
+        }
+        for root in ["", "/", "//"] {
+            assert!(handle_op(&json!({"root": root}), "close", &mut pool).is_err());
+        }
+        let err = handle_op(&json!({}), "bogus", &mut pool).unwrap_err();
+        assert_eq!(err, "unknown daemon op 'bogus'");
+    }
+
+    #[test]
+    fn close_on_an_empty_pool_reports_zero() {
+        let mut pool = Pool::default();
+        let out = handle_op(&json!({"root": "/tmp/none"}), "close", &mut pool).unwrap();
+        assert_eq!(out, json!({"closed": 0}));
     }
 }
