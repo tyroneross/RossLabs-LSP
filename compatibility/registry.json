@@ -2699,6 +2699,282 @@
         "snapshot": "parsed 2026-11-08",
         "workspace": "not-applicable"
       }
+    },
+    {
+      "capability": "external-busy-signal-for-scratch-folder",
+      "cause": "SwiftPM does not wait on, or hold, an advisory lock on .build/.lock that another process can observe.",
+      "components": [
+        {
+          "name": "SwiftPM",
+          "version": "Swift 6.4.2"
+        },
+        {
+          "name": "Easy Terminal build-output cleaner",
+          "version": "main 2aa8b820"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "swift build did not wait while another process held a flock or a POSIX lock on .build/.lock.",
+          "scope": "Swift 6.4.2 on one Mac; one package",
+          "source": "Easy Terminal repository (private): docs/storage-health.md (SwiftPM section); commit a7a6446c"
+        },
+        {
+          "observed_at": "2026-11-11",
+          "result": "1,884 checks at 5 ms across a build, a test run and a release build found no flock and no POSIX lock on .build/.lock.",
+          "scope": "Swift 6.4.2 on one Mac; swift build, swift test, swift build -c release",
+          "source": "Easy Terminal repository (private): docs/storage-health.md (SwiftPM section); commit f6bd2dc2"
+        },
+        {
+          "observed_at": "2026-11-11",
+          "result": "After the cleaner removed out, or the older layout's triple folder while build.db, debug.yaml and the debug link remained, swift build succeeded; 115 cleaner tests passed.",
+          "scope": "Real Swift toolchain, tiny package, both .build layouts",
+          "source": "Easy Terminal repository (private): tools/test_lane_build_retention.py test_real_swiftpm_package_builds_again_after_the_cleaner_took_its_output; commit f6bd2dc2"
+        }
+      ],
+      "id": "build-dependencies.swiftpm.no-build-lock@6.4.2",
+      "owner": "Tools that delete SwiftPM output (Easy Terminal tools/lane_build_retention.py)",
+      "remediation": "Do not use .build/.lock as a guard or busy signal. Require a clean per-process open-file and working-directory check, rename each child (out, index-build, <triple>) aside exclusively, re-check the moved path, then delete. Keep checkouts, repositories and artifacts. A swift build that starts in the gap may fail once and succeeds on rerun.",
+      "section": "build-dependencies",
+      "status": "mitigated",
+      "symptom": "A cleaner that takes a flock or POSIX lock on .build/.lock before deleting SwiftPM output does not stop a concurrent swift build, and a running swift build or swift test shows no lock on that file.",
+      "validity": {
+        "build_target": "SwiftPM debug and release builds, swift test",
+        "capabilities": [
+          "support:no"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "One Swift version on one machine.",
+          "Absence of a lock was sampled every 5 ms, not traced.",
+          "A build starting between the first check and the rename can still fail once."
+        ],
+        "snapshot": "Easy Terminal main 2aa8b820; measurements 2026-11-10 and 2026-11-11",
+        "workspace": "Easy Terminal worktrees with a tracked Package.swift"
+      }
+    },
+    {
+      "capability": "recursive-directory-delete",
+      "cause": "Finder can write .DS_Store into a directory while another process is deleting it.",
+      "components": [
+        {
+          "name": "macOS Finder",
+          "version": "unknown"
+        },
+        {
+          "name": "Easy Terminal build-output removal script",
+          "version": "evidence/reclaim/remove_one.py as run 2026-11-10"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "1 of 152 removed folders first stopped on a .DS_Store Finder wrote during removal; an approved retry that removed only that exact name succeeded.",
+          "scope": "One machine, one run of 152 build folders",
+          "source": "Easy Terminal repository (private): docs/verification/perf-durability-2026-11-10/runtime-storage/build-output-reclaim-2026-11-10.md (Result); commit b4fa8a36"
+        }
+      ],
+      "id": "environments.macos.finder-ds-store-during-recursive-delete",
+      "owner": "Tools that bulk-delete folders on macOS",
+      "remediation": "On a not-empty failure, re-scan; if only files named exactly .DS_Store and empty directories remain, remove those and retry once. Treat any other leftover as a real failure.",
+      "section": "environments",
+      "status": "mitigated",
+      "symptom": "A recursive delete of a build folder stopped with an error because the folder was not empty; only a .DS_Store file Finder wrote during the removal remained.",
+      "validity": {
+        "build_target": "not-applicable",
+        "capabilities": [
+          "support:partial"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "Observed once; trigger conditions (an open Finder window, Spotlight) were not established."
+        ],
+        "snapshot": "removal run 2026-11-10 20:41Z to 21:06Z",
+        "workspace": "Easy Terminal worktrees"
+      }
+    },
+    {
+      "capability": "per-process-open-file-probe",
+      "cause": "proc_pidinfo(PROC_PIDLISTFDS) can report a nonzero list size and then return zero descriptors with errno 0; the PROC_PIDREGIONPATHINFO walk ends with EINVAL as its normal end-of-map.",
+      "components": [
+        {
+          "name": "macOS libproc",
+          "version": "unknown"
+        },
+        {
+          "name": "Xcode DTServiceHub",
+          "version": "unknown"
+        },
+        {
+          "name": "Easy Terminal build-output cleaner",
+          "version": "main 2aa8b820"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "Xcode's DTServiceHub reported a descriptor-list size and then zero descriptors with errno 0; the memory-region walk ended with EINVAL for both the probe's own process and its parent.",
+          "scope": "One Mac; processes visible to an unprivileged user",
+          "source": "Easy Terminal repository (private): tools/lane_build_retention.py (libproc probe comments); commit 0fd02488"
+        }
+      ],
+      "id": "environments.macos.libproc-empty-fd-list-and-region-walk-end",
+      "owner": "Tools reading process state through libproc (Easy Terminal tools/lane_build_retention.py)",
+      "remediation": "Set errno to 0 before each call. Treat a zero answer with errno 0 as an empty list, EINVAL as the end of the region walk, ESRCH as an exited process; treat any other error as unreadable.",
+      "section": "environments",
+      "status": "mitigated",
+      "symptom": "A machine-wide libproc probe that treats any zero return as unreadable marks processes as unreadable and blocks every decision that depends on it.",
+      "validity": {
+        "build_target": "not-applicable",
+        "capabilities": [
+          "support:partial"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "Xcode and macOS versions were not recorded.",
+          "Processes owned by other users were skipped."
+        ],
+        "snapshot": "Easy Terminal main 2aa8b820",
+        "workspace": "not-applicable"
+      }
+    },
+    {
+      "capability": "scratch-file-durability",
+      "cause": "macOS empties /private/tmp at restart; Claude Code places session scratchpads and task outputs under /private/tmp/claude-<uid>.",
+      "components": [
+        {
+          "name": "macOS",
+          "version": "unknown"
+        },
+        {
+          "name": "Claude Code",
+          "version": "unknown"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "After a restart at about 09:19Z, /private/tmp was emptied (free disk 29.7 GiB at 09:15Z, 70.9 GiB at 09:22Z) and raw sample files kept only in scratch were lost; extracts already committed survived.",
+          "scope": "One Mac, one restart",
+          "source": "Easy Terminal repository (private): docs/verification/perf-durability-2026-11-10/runtime-storage/README.md (restart section); docs/storage-health.md (Claude Code temp row)"
+        }
+      ],
+      "id": "environments.macos.private-tmp-cleared-on-restart",
+      "owner": "Agents and tools that keep evidence in temp scratch",
+      "remediation": "Copy any evidence that must outlive the session into the repository or another durable folder before relying on it; treat /private/tmp contents as lost at restart.",
+      "section": "environments",
+      "status": "reproduced",
+      "symptom": "Agent scratch files under /private/tmp, including Claude Code session scratchpads, are gone after the Mac restarts.",
+      "validity": {
+        "build_target": "not-applicable",
+        "capabilities": [
+          "support:no"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "One restart observed.",
+          "Claude Code version not recorded."
+        ],
+        "snapshot": "restart 2026-11-10 about 09:19Z",
+        "workspace": "not-applicable"
+      }
+    },
+    {
+      "capability": "process-memory-measurement",
+      "cause": "Heap pages the allocator has freed stay resident until macOS reclaims them; footprint counts only dirty memory charged to the process.",
+      "components": [
+        {
+          "name": "macOS ps",
+          "version": "unknown"
+        },
+        {
+          "name": "macOS footprint",
+          "version": "unknown"
+        },
+        {
+          "name": "Easy Terminal app",
+          "version": "installed build 2026-11-10"
+        },
+        {
+          "name": "Rally daemon",
+          "version": "unknown"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "ps reported 1,075 to 1,151 MB resident for the app while footprint read 489 to 566 MB over seven readings; about 695 MB of resident memory was freed heap.",
+          "scope": "One app process, 13 live panes, 12:01Z to 12:31Z, display off",
+          "source": "Easy Terminal repository (private): docs/verification/perf-durability-2026-11-10/runtime-storage/app-memory.md"
+        },
+        {
+          "observed_at": "2026-11-10",
+          "result": "A private Rally daemon after 21 inbox requests had 2,249 MB RSS, 156 MB live heap and 0 leaked bytes (ps, leaks); the live daemon went from 1,430 MB to 4,192 MB during about 55 commands and was back at 1,241 MB an hour later.",
+          "scope": "One machine; Rally daemon on a private copy of one ledger and the live room",
+          "source": "Easy Terminal repository (private): docs/verification/perf-durability-2026-11-10/runtime-storage/rally-efficiency.md"
+        }
+      ],
+      "id": "environments.macos.rss-overstates-footprint",
+      "owner": "Any agent or tool reporting process memory on macOS",
+      "remediation": "Track footprint <pid> (or phys_footprint), not RSS. Confirm a suspected leak with leaks <pid> and live-heap size before calling RSS growth a leak.",
+      "section": "environments",
+      "status": "reproduced",
+      "symptom": "Resident memory from ps or top reads about 2 times the process footprint and swings by gigabytes, which looks like a leak.",
+      "validity": {
+        "build_target": "not-applicable",
+        "capabilities": [
+          "support:partial"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "Two processes on one machine.",
+          "The 2x ratio depends on allocation pattern and memory pressure."
+        ],
+        "snapshot": "measurements 2026-11-10",
+        "workspace": "not-applicable"
+      }
+    },
+    {
+      "capability": "stable-folder-identity-across-restart",
+      "cause": "macOS can assign a volume a new st_dev device id across a restart; path and inode stay the same.",
+      "components": [
+        {
+          "name": "macOS",
+          "version": "unknown"
+        },
+        {
+          "name": "Easy Terminal build-output cleaner",
+          "version": "main 2aa8b820"
+        }
+      ],
+      "evidence": [
+        {
+          "observed_at": "2026-11-10",
+          "result": "After a restart at about 09:19Z, the cleaner refused 17 marked folders (35.7 GiB) because only the stored device id differed.",
+          "scope": "One Mac, one restart, one APFS data volume",
+          "source": "Easy Terminal repository (private): docs/storage-health.md (marker proof); tools/lane_build_retention.py marker_device_is_stale; commit 0c7c1946"
+        }
+      ],
+      "id": "environments.macos.volume-device-id-changes-after-restart",
+      "owner": "Any tool persisting st_dev as identity (Easy Terminal tools/lane_build_retention.py)",
+      "remediation": "Treat st_dev as valid only for the current boot. Accept a marker whose real path and inode match when only the device id differs and the folder is on the same device as its worktree; keep refusing a different inode, a different path, or a folder on another device. Log the acceptance with a note.",
+      "section": "environments",
+      "status": "mitigated",
+      "symptom": "A marker that identifies a folder by real path, device id and inode stops matching after the Mac restarts, so every folder marked before the restart looks like it belongs to another folder.",
+      "validity": {
+        "build_target": "not-applicable",
+        "capabilities": [
+          "support:no"
+        ],
+        "environment": "One Mac (16 CPUs, 128 GiB) under heavy multi-agent load; macOS version at measurement not stated in the source (sw_vers on the same machine when recorded, 2026-11-10: 27.0.1)",
+        "limitations": [
+          "Observed across one restart; whether every restart changes the id was not established.",
+          "APFS firmlinks share a device and are not detected by the same-device check."
+        ],
+        "snapshot": "Easy Terminal main 2aa8b820",
+        "workspace": "Easy Terminal worktrees"
+      }
     }
   ],
   "schema_version": 1
