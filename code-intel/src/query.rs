@@ -263,8 +263,7 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
         let Ok(uri) = client.open(file, language) else {
             continue;
         };
-        let root = workspace_root(std::path::Path::new(file));
-        let tree = match outline(client, &uri, &root) {
+        let tree = match outline(client, &uri) {
             Ok(Outline::Ready(tree)) => tree,
             Ok(Outline::Unknown { why, .. }) => {
                 unknown.push(format!("{file}: {why}"));
@@ -398,12 +397,12 @@ pub(crate) fn run_with_client(
     let uri = client.open(abs, language)?;
 
     // Whether the server produced a usable answer rather than an early empty.
-    let mut ready = true;
+    let ready = true;
     let result = match kind {
-        Kind::Symbols => match outline(client, &uri, root)? {
+        Kind::Symbols => match outline(client, &uri)? {
             Outline::Ready(tree) => tree,
-            Outline::Unknown { why, workspace_error } => {
-                return Ok(unknown_envelope(kind, abs, server, root, &why, workspace_error));
+            Outline::Unknown { why, health } => {
+                return Ok(unknown_envelope(kind, abs, server, root, &why, health));
             }
         },
         Kind::Diagnostics => client.wait_diagnostics(&uri, Duration::from_secs(30))?,
@@ -416,10 +415,10 @@ pub(crate) fn run_with_client(
                     let text = std::fs::read_to_string(abs).map_err(|e| e.to_string())?;
                     lsp::to_lsp_position(&text, *line, *col)?
                 }
-                Selector::Symbol { path } => match outline(client, &uri, root)? {
+                Selector::Symbol { path } => match outline(client, &uri)? {
                     Outline::Ready(tree) => selector::resolve_symbol(&tree, path)?,
-                    Outline::Unknown { why, workspace_error } => {
-                        return Ok(unknown_envelope(kind, abs, server, root, &why, workspace_error));
+                    Outline::Unknown { why, health } => {
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health));
                     }
                 },
                 Selector::Whole => return Err("this query needs a symbol or position".into()),
@@ -451,15 +450,22 @@ pub(crate) fn run_with_client(
             // readiness policy for those indexers; completed TS/JS requests are
             // handled separately below.
             let deadline = std::time::Instant::now() + INDEX_BUDGET;
+            // tsserver and the CSS service answer only once their request has
+            // completed, so an empty reply from an idle one is real. Other
+            // servers without status keep the old rule: empty is never trusted.
+            let trust_idle = matches!(
+                server.command,
+                "typescript-language-server" | "vscode-css-language-server"
+            );
             let answer;
             loop {
                 let idle = client.wait_until_idle(Duration::from_secs(2));
-                let attempt = client.request(method, params.clone());
-                let a = match attempt {
+                let a = match client.request(method, params.clone()) {
                     Ok(a) => a,
                     Err(e) if is_retryable(&e) => {
                         if std::time::Instant::now() >= deadline {
-                            return Err(format!("{e} (server never finished loading)"));
+                            let why = format!("{e} (server never finished loading)");
+                            return Ok(unknown_envelope(kind, abs, server, root, &why, None));
                         }
                         std::thread::sleep(Duration::from_millis(400));
                         continue;
@@ -467,27 +473,21 @@ pub(crate) fn run_with_client(
                     Err(e) => return Err(e),
                 };
                 let empty = matches!(&a, Value::Null) || a.as_array().is_some_and(|x| x.is_empty());
-                // The TS/JS adapter awaits tsserver's completed semantic
-                // request. No definitions/references is a valid result, not
-                // a cold rust-analyzer indexing signal. Still honor explicit
-                // loading progress and retryable cancellation responses.
-                let completed_empty = idle
-                    && matches!(
-                        server.command,
-                        "typescript-language-server" | "vscode-css-language-server"
-                    );
-                let broken = empty
-                    && (client.workspace_error().is_some()
-                        || (idle && client.workspace_warning().is_some()));
-                if !empty || completed_empty || broken || std::time::Instant::now() >= deadline {
-                    ready = !empty || completed_empty;
-                    if ready {
-                        client.mark_proven_ready();
-                    }
+                if !empty {
+                    client.mark_proven_ready();
                     answer = a;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                match classify_empty(client, idle, trust_idle, deadline) {
+                    Empty::Real => {
+                        answer = a;
+                        break;
+                    }
+                    Empty::Unknown { why, health } => {
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health));
+                    }
+                    Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
+                }
             }
             answer
         }
@@ -502,11 +502,7 @@ pub(crate) fn run_with_client(
         result
     };
 
-    let empty = match &result {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    };
+
 
     // Compact by default. A caller is an agent paying for every token of this
     // payload, and raw LSP locations carry a full URI plus a four-number range
@@ -516,7 +512,7 @@ pub(crate) fn run_with_client(
     // context and spending it. `--raw` keeps the untouched LSP shape.
     let result = if raw { result } else { compact(&result, root) };
 
-    let mut envelope = json!({
+    let envelope = json!({
         "query": format!("{kind:?}").to_lowercase(),
         "file": abs,
         "server": server.command,
@@ -524,49 +520,86 @@ pub(crate) fn run_with_client(
         "ready": ready,
         "result": result,
     });
-    // An empty answer from a server that never finished indexing is unknown,
-    // not negative. Say so rather than letting a caller treat it as fact.
-    if empty && !ready {
-        let warned = client.workspace_warning().map(server_warning_note);
-        envelope["warning"] = match client.workspace_error() {
-            Some(why) => {
-                envelope["workspace_error"] = json!(why);
-                json!(workspace_load_error(root, why))
-            }
-            None if warned.is_some() => json!(warned),
-            None => json!(
-                "server was still indexing when queried; an empty result here means \"unknown\", not \"none\""
-            ),
-        };
-    }
+    // Every unknown answer returned early through `unknown_envelope`; what
+    // reaches here is an answer the server finished.
     Ok(envelope)
-}
-
-/// The note for an empty answer while rust-analyzer stands on a warning.
-fn server_warning_note(warning: &str) -> String {
-    let first = warning.lines().find(|l| !l.trim().is_empty()).unwrap_or(warning).trim();
-    format!(
-        "the server returned nothing while reporting a warning, so this is unknown, not \
-         absent. rust-analyzer says: {first}"
-    )
 }
 
 /// A file's symbol outline, or why it is not known yet.
 pub(crate) enum Outline {
     Ready(Value),
-    Unknown { why: String, workspace_error: Option<String> },
+    Unknown { why: String, health: Option<Value> },
+}
+
+/// What an empty reply means, judged from what the server said during and
+/// before the request.
+enum Empty {
+    /// The server finished and is healthy: nothing is the answer.
+    Real,
+    /// It finished in a degraded state, or the budget ran out while it worked.
+    Unknown { why: String, health: Option<Value> },
+    /// It is still working: ask again.
+    Retry,
+}
+
+/// Judge an empty reply. Status absorbed while the request ran counts: busy
+/// means retry; finished and healthy means real; finished under a "warning" or
+/// "error" status means unknown with the server's own message, because that
+/// health also covers trouble unrelated to this answer and so proves neither
+/// absence nor a load failure. A server that never reports status is judged by
+/// `$/progress` idleness when `trust_idle`, otherwise it counts as busy until
+/// the deadline, as before status support existed.
+fn classify_empty(
+    client: &Client,
+    idle: bool,
+    trust_idle: bool,
+    deadline: std::time::Instant,
+) -> Empty {
+    let health = client
+        .health_note()
+        .map(|(h, m)| (h, m.lines().find(|l| !l.trim().is_empty()).unwrap_or(m).trim().to_string()));
+    let busy = client.reports_busy().unwrap_or(!(idle && trust_idle));
+    let health_json = health
+        .as_ref()
+        .map(|(h, m)| json!({"health": h, "message": m}));
+    if !busy {
+        return match health {
+            None => Empty::Real,
+            Some((h, m)) => Empty::Unknown {
+                why: format!(
+                    "the server returned nothing while reporting {h} health, so this is \
+                     unknown, not absent. It says: {m}"
+                ),
+                health: health_json,
+            },
+        };
+    }
+    if std::time::Instant::now() < deadline {
+        return Empty::Retry;
+    }
+    Empty::Unknown {
+        why: match &health {
+            None => "the server was still indexing when the budget ran out, so this is \
+                     unknown, not absent"
+                .into(),
+            Some((h, m)) => format!(
+                "the server was still working when the budget ran out, so this is unknown, \
+                 not absent. Its last {h} status says: {m}"
+            ),
+        },
+        health: health_json,
+    }
 }
 
 /// Ask for a file's outline, again while the server is still working on the
 /// workspace.
 ///
 /// An empty outline is ambiguous: a comment-only file has none, and a loading
-/// server answers `[]` too, which used to surface as "no symbol named X" for a
-/// symbol the file defines (et-project-page `HostAction`, 2026-11-24). An empty
-/// answer counts only once the server is done: rust-analyzer's status says
-/// quiescent, or a server without status reports no `$/progress` work. Busy
-/// retries back off and stop at `INDEX_BUDGET` with `Unknown`, never absence.
-pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outline, String> {
+/// server answers `[]` or null too, which used to surface as "no symbol named X"
+/// for a symbol the file defines (et-project-page `HostAction`, 2026-11-24).
+/// `classify_empty` decides; outlines trust `$/progress` idleness for servers
+/// without status, since an outline needs no workspace index.
+pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String> {
     let deadline = std::time::Instant::now() + INDEX_BUDGET;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -581,7 +614,7 @@ pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outl
                 if std::time::Instant::now() >= deadline {
                     return Ok(Outline::Unknown {
                         why: format!("{e} (server never finished loading)"),
-                        workspace_error: None,
+                        health: None,
                     });
                 }
                 std::thread::sleep(Duration::from_millis(400));
@@ -593,49 +626,24 @@ pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outl
             client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
         }
-        if let Some(why) = client.workspace_error() {
-            return Ok(Outline::Unknown {
-                why: workspace_load_error(root, why),
-                workspace_error: Some(why.to_string()),
-            });
+        match classify_empty(client, idle, true, deadline) {
+            Empty::Real => return Ok(Outline::Ready(tree)),
+            Empty::Unknown { why, health } => return Ok(Outline::Unknown { why, health }),
+            Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
         }
-        // rust-analyzer reports a failed `cargo metadata` as a "warning", the same
-        // health it uses for unrelated trouble, so a warning proves nothing about
-        // loading. An empty answer under a standing warning is reported as
-        // unknown with the server's own words, never as a load failure and never
-        // as a real empty (a comment-only file then reads unknown: the safe side).
-        if let (true, Some(w)) = (idle, client.workspace_warning()) {
-            return Ok(Outline::Unknown {
-                why: server_warning_note(w),
-                workspace_error: None,
-            });
-        }
-        let busy = client.reports_busy().unwrap_or(!idle);
-        if !busy {
-            return Ok(Outline::Ready(tree));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Ok(Outline::Unknown {
-                why: "the server was still indexing and returned no outline, so this is \
-                      unknown, not absent"
-                    .into(),
-                workspace_error: None,
-            });
-        }
-        std::thread::sleep(Duration::from_millis(400));
     }
 }
 
 /// The envelope for a query whose answer is not known yet: same shape as a
-/// real answer, `ready: false`, the reason in `warning`, and the server's own
-/// load error when it gave one.
+/// real answer, `ready: false`, `result: null`, the reason in `warning`, and
+/// the server's last non-ok status in `server_health` when it gave one.
 fn unknown_envelope(
     kind: Kind,
     abs: &str,
     server: &registry::Server,
     root: &str,
     why: &str,
-    workspace_error: Option<String>,
+    health: Option<Value>,
 ) -> Value {
     let mut envelope = json!({
         "query": format!("{kind:?}").to_lowercase(),
@@ -646,20 +654,10 @@ fn unknown_envelope(
         "result": Value::Null,
         "warning": why,
     });
-    if let Some(e) = workspace_error {
-        envelope["workspace_error"] = json!(e);
+    if let Some(h) = health {
+        envelope["server_health"] = h;
     }
     envelope
-}
-
-/// The message for a workspace the server says it cannot load. Answers stay empty
-/// until the project loads, so the caller needs the server's reason, not "indexing".
-fn workspace_load_error(root: &str, why: &str) -> String {
-    let first = why.lines().find(|l| !l.trim().is_empty()).unwrap_or(why).trim();
-    format!(
-        "the server could not load the workspace at {root}, so every answer is unknown until \
-         it loads: {first}"
-    )
 }
 
 /// Reduce LSP locations to what a caller acts on: a repo-relative path, a

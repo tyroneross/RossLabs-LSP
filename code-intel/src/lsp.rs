@@ -295,15 +295,14 @@ impl Client {
         self.proven_ready = true;
     }
 
-    /// The server's own report that it cannot load this workspace, once it has
-    /// stopped working on it. `None` while it is still busy or healthy.
-    pub fn workspace_error(&self) -> Option<&str> {
-        self.workspace_error.as_deref().filter(|_| self.quiescent)
-    }
-
-    /// The server's last "warning" status message, while it stands.
-    pub fn workspace_warning(&self) -> Option<&str> {
-        self.workspace_warning.as_deref()
+    /// The server's last non-ok status as `(health, message)`: "error" before
+    /// "warning". It describes the server, not this answer: a caller uses it to
+    /// explain an empty reply, never to claim what went wrong.
+    pub fn health_note(&self) -> Option<(&'static str, &str)> {
+        self.workspace_error
+            .as_deref()
+            .map(|m| ("error", m))
+            .or_else(|| self.workspace_warning.as_deref().map(|m| ("warning", m)))
     }
 
     /// Whether the server says it still has background work (rust-analyzer's

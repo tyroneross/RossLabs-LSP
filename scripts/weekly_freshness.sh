@@ -82,8 +82,11 @@ else:
         extra.append("%s installed %s vs %s: refresh %s" % (
             h["id"], h["installed"], ",".join(h["observed_versions"]), " ".join(h["reverify"])))
 r, err = load("routes")
-if err or not isinstance(r, dict) or "stale" not in r:
-    parts.append("routes: " + (err or "not checked (no stale list in output)"))
+if not err and not (isinstance(r, dict) and isinstance(r.get("stale"), list)
+                    and isinstance(r.get("total"), int) and isinstance(r.get("unverified", []), list)):
+    err = "not checked (no stale list and total in output)"
+if err:
+    parts.append("routes: " + err)
 else:
     parts.append("stale routes %d/%d (>%s days)%s" % (len(r["stale"]), r["total"], r["stale_days"],
         (": " + ",".join(x["id"] for x in r["stale"])) if r["stale"] else ""))
