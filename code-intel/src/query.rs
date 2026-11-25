@@ -672,8 +672,10 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             }
             Err(e) => return Err(e),
         };
+        // No `mark_proven_ready` here: an outline is syntax-only, so it says
+        // nothing about whether semantic requests (refs, def) are ready yet,
+        // and marking it would skip their idle grace (Codex review round 8).
         if tree.as_array().is_some_and(|a| !a.is_empty()) {
-            client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
         }
         if cancelled {
@@ -690,10 +692,7 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             });
         }
         match classify_empty(client, idle, true, false, deadline, &mut confirmed) {
-            Empty::Real => {
-                client.mark_proven_ready();
-                return Ok(Outline::Ready(tree));
-            }
+            Empty::Real => return Ok(Outline::Ready(tree)),
             Empty::Unknown { why, health } => {
                 return Ok(Outline::Unknown { why, health, reply: tree })
             }
