@@ -65,14 +65,14 @@ if err:
     parts.append("compat records: " + err)
 else:
     # Superseded records are history: count only the current ones.
-    current = [r for r in s["records"] if not r.get("superseded_by")]
+    current = [r for r in s.get("records", []) if not r.get("superseded_by")]
     stale = [r["id"] for r in current if r.get("freshness", {}).get("stale")]
-    parts.append("stale %d/%d current records (>%s days)" % (len(stale), len(current), s["stale_days"]))
+    parts.append("stale %d/%d current records (>%s days)" % (len(stale), len(current), s.get("stale_days", "?")))
 d, err = load("drift")
 if err:
     parts.append("host drift: " + err)
 else:
-    drift = [h for h in d["hosts"] if h["status"] == "drift"]
+    drift = [h for h in d.get("hosts", []) if h.get("status") == "drift"]
     parts.append("drift %d host(s)" % len(drift))
     for h in drift:
         extra.append("%s installed %s vs %s: refresh %s" % (

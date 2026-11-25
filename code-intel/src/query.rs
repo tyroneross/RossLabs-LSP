@@ -478,7 +478,9 @@ pub(crate) fn run_with_client(
                     );
                 let broken = empty
                     && (client.workspace_error().is_some()
-                        || (idle && client.workspace_warning().is_some()));
+                        || (idle
+                            && client.workspace_warning().is_some()
+                            && cargo_load_failure(root).is_some()));
                 if !empty || completed_empty || broken || std::time::Instant::now() >= deadline {
                     ready = !empty || completed_empty;
                     if ready {
@@ -527,10 +529,11 @@ pub(crate) fn run_with_client(
     // An empty answer from a server that never finished indexing is unknown,
     // not negative. Say so rather than letting a caller treat it as fact.
     if empty && !ready {
-        let load = client
-            .workspace_error()
-            .or_else(|| client.workspace_warning())
-            .map(str::to_string);
+        let load = client.workspace_error().map(str::to_string).or_else(|| {
+            client
+                .workspace_warning()
+                .and_then(|_| cargo_load_failure(root))
+        });
         envelope["warning"] = match load.as_deref() {
             Some(why) => {
                 envelope["workspace_error"] = json!(why);
@@ -542,6 +545,33 @@ pub(crate) fn run_with_client(
         };
     }
     Ok(envelope)
+}
+
+/// Cargo's own error when it cannot load the workspace at `root` with its
+/// dependencies (what rust-analyzer needs), or `None` when it loads or `root`
+/// is not a Cargo workspace. Asked only when a server's answer is empty and its
+/// status carries a warning, so a healthy project never pays for it.
+fn cargo_load_failure(root: &str) -> Option<String> {
+    if !std::path::Path::new(root).join("Cargo.toml").is_file() {
+        return None;
+    }
+    let out = std::process::Command::new("cargo")
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("cargo metadata failed with no message");
+    Some(format!("cargo metadata: {first}"))
 }
 
 /// A file's symbol outline, or why it is not known yet.
@@ -564,10 +594,24 @@ pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outl
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let idle = client.wait_until_idle(left.min(Duration::from_secs(2)));
-        let tree = client.request(
+        let tree = match client.request(
             "textDocument/documentSymbol",
             json!({"textDocument": {"uri": uri}}),
-        )?;
+        ) {
+            Ok(t) => t,
+            // ContentModified / ServerCancelled while loading: back off, ask again.
+            Err(e) if is_retryable(&e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(Outline::Unknown {
+                        why: format!("{e} (server never finished loading)"),
+                        workspace_error: None,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if tree.as_array().is_some_and(|a| !a.is_empty()) {
             client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
@@ -578,14 +622,17 @@ pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outl
                 workspace_error: Some(why.to_string()),
             });
         }
-        // A standing warning with no progress outstanding is the server's answer:
-        // it could not load the project and will keep returning nothing.
-        if let (true, Some(why)) = (idle, client.workspace_warning()) {
-            let why = why.to_string();
-            return Ok(Outline::Unknown {
-                why: workspace_load_error(root, &why),
-                workspace_error: Some(why),
-            });
+        // rust-analyzer reports a failed `cargo metadata` as a "warning", the same
+        // health it uses for unrelated trouble. Only Cargo failing to load the
+        // workspace itself counts as a load failure; any other warning falls
+        // through to the normal readiness rules.
+        if let (true, Some(_)) = (idle, client.workspace_warning()) {
+            if let Some(why) = cargo_load_failure(root) {
+                return Ok(Outline::Unknown {
+                    why: workspace_load_error(root, &why),
+                    workspace_error: Some(why),
+                });
+            }
         }
         let busy = client.reports_busy().unwrap_or(!idle);
         if !busy {
@@ -909,6 +956,30 @@ mod tests {
             workspace_root(&root.join("tools/stray/src/lib.rs")),
             root.join("tools/stray").to_string_lossy()
         );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The Rune pilot without `vendor/rune`: Cargo cannot load the workspace, and
+    /// that, not an arbitrary server warning, is what counts as a load failure.
+    #[test]
+    fn cargo_load_failure_names_a_workspace_cargo_cannot_load() {
+        let tmp = std::env::temp_dir().join(format!("lsp-cargo-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("good/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("broken/src")).unwrap();
+        let pkg = "[package]\nname = \"x\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+        std::fs::write(tmp.join("good/Cargo.toml"), pkg).unwrap();
+        std::fs::write(tmp.join("good/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            tmp.join("broken/Cargo.toml"),
+            format!("{pkg}[dependencies]\nmissing = {{ path = \"vendor/missing\" }}\n"),
+        )
+        .unwrap();
+        std::fs::write(tmp.join("broken/src/lib.rs"), "").unwrap();
+        let at = |d: &str| cargo_load_failure(&tmp.join(d).to_string_lossy());
+        assert_eq!(at("good"), None);
+        assert!(at("broken").is_some_and(|e| e.starts_with("cargo metadata:")), "{:?}", at("broken"));
+        assert_eq!(at("absent"), None, "a folder with no Cargo.toml is not a Cargo failure");
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
