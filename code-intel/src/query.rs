@@ -644,6 +644,9 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
     let deadline = std::time::Instant::now() + INDEX_BUDGET;
     let mut confirmed = false;
     let mut first = true;
+    // Once the server has cancelled this outline, only a non-empty outline
+    // settles it: empties after a cancellation stay unknown (Codex round 7).
+    let mut cancelled = false;
     loop {
         // The first request goes out at once, as on main: a server without
         // progress reporting must not pay the idle grace for a plain outline.
@@ -663,6 +666,7 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
                 if std::time::Instant::now() >= deadline {
                     return Err(format!("{e} (no usable answer before the deadline)"));
                 }
+                cancelled = true;
                 std::thread::sleep(Duration::from_millis(400));
                 continue;
             }
@@ -671,6 +675,19 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
         if tree.as_array().is_some_and(|a| !a.is_empty()) {
             client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
+        }
+        if cancelled {
+            if std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            return Ok(Outline::Unknown {
+                why: "the server cancelled this outline and then returned nothing before the \
+                      deadline, so this is unknown, not absent"
+                    .into(),
+                health: None,
+                reply: tree,
+            });
         }
         match classify_empty(client, idle, true, false, deadline, &mut confirmed) {
             Empty::Real => {
