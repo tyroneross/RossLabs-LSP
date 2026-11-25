@@ -402,7 +402,7 @@ pub(crate) fn run_with_client(
         Kind::Symbols => match outline(client, &uri)? {
             Outline::Ready(tree) => tree,
             Outline::Unknown { why, health } => {
-                return Ok(unknown_envelope(kind, abs, server, root, &why, health));
+                return Ok(unknown_envelope(kind, abs, server, root, &why, health, Value::Null));
             }
         },
         Kind::Diagnostics => client.wait_diagnostics(&uri, Duration::from_secs(30))?,
@@ -418,7 +418,7 @@ pub(crate) fn run_with_client(
                 Selector::Symbol { path } => match outline(client, &uri)? {
                     Outline::Ready(tree) => selector::resolve_symbol(&tree, path)?,
                     Outline::Unknown { why, health } => {
-                        return Ok(unknown_envelope(kind, abs, server, root, &why, health));
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health, Value::Null));
                     }
                 },
                 Selector::Whole => return Err("this query needs a symbol or position".into()),
@@ -458,14 +458,16 @@ pub(crate) fn run_with_client(
                 "typescript-language-server" | "vscode-css-language-server"
             );
             let answer;
+            let mut confirmed = false;
             loop {
                 let idle = client.wait_until_idle(Duration::from_secs(2));
                 let a = match client.request(method, params.clone()) {
                     Ok(a) => a,
+                    // An error, as on main, so the daemon drops a server that
+                    // keeps cancelling instead of handing it to the next caller.
                     Err(e) if is_retryable(&e) => {
                         if std::time::Instant::now() >= deadline {
-                            let why = format!("{e} (server never finished loading)");
-                            return Ok(unknown_envelope(kind, abs, server, root, &why, None));
+                            return Err(format!("{e} (no usable answer before the deadline)"));
                         }
                         std::thread::sleep(Duration::from_millis(400));
                         continue;
@@ -478,13 +480,15 @@ pub(crate) fn run_with_client(
                     answer = a;
                     break;
                 }
-                match classify_empty(client, idle, trust_idle, deadline) {
+                match classify_empty(client, idle, trust_idle, deadline, &mut confirmed) {
                     Empty::Real => {
+                        client.mark_proven_ready();
                         answer = a;
                         break;
                     }
                     Empty::Unknown { why, health } => {
-                        return Ok(unknown_envelope(kind, abs, server, root, &why, health));
+                        let raw_empty = if raw { a } else { Value::Null };
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health, raw_empty));
                     }
                     Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
                 }
@@ -554,15 +558,27 @@ fn classify_empty(
     idle: bool,
     trust_idle: bool,
     deadline: std::time::Instant,
+    confirmed: &mut bool,
 ) -> Empty {
     let health = client
         .health_note()
         .map(|(h, m)| (h, m.lines().find(|l| !l.trim().is_empty()).unwrap_or(m).trim().to_string()));
-    let busy = client.reports_busy().unwrap_or(!(idle && trust_idle));
+    // Progress outstanding after the reply outranks a cached status: a pooled
+    // client can still hold "quiescent" from the previous query.
+    let busy = client.progress_outstanding()
+        || client.reports_busy().unwrap_or(!(idle && trust_idle));
     let health_json = health
         .as_ref()
         .map(|(h, m)| json!({"health": h, "message": m}));
     if !busy {
+        // A status-backed healthy empty is asked again once: a status from before
+        // this request (or one not yet sent) cannot alone make "nothing" the
+        // answer. Servers without status keep their one-shot behaviour.
+        let status_backed = client.reports_busy().is_some();
+        if status_backed && health.is_none() && !*confirmed && std::time::Instant::now() < deadline {
+            *confirmed = true;
+            return Empty::Retry;
+        }
         return match health {
             None => Empty::Real,
             Some((h, m)) => Empty::Unknown {
@@ -574,17 +590,18 @@ fn classify_empty(
             },
         };
     }
+    *confirmed = false;
     if std::time::Instant::now() < deadline {
         return Empty::Retry;
     }
     Empty::Unknown {
         why: match &health {
-            None => "the server was still indexing when the budget ran out, so this is \
-                     unknown, not absent"
+            None => "no usable answer arrived before the deadline, so this is unknown, not \
+                     absent"
                 .into(),
             Some((h, m)) => format!(
-                "the server was still working when the budget ran out, so this is unknown, \
-                 not absent. Its last {h} status says: {m}"
+                "no usable answer arrived before the deadline, so this is unknown, not \
+                 absent. The server's last {h} status says: {m}"
             ),
         },
         health: health_json,
@@ -601,9 +618,17 @@ fn classify_empty(
 /// without status, since an outline needs no workspace index.
 pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String> {
     let deadline = std::time::Instant::now() + INDEX_BUDGET;
+    let mut confirmed = false;
+    let mut first = true;
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let idle = client.wait_until_idle(left.min(Duration::from_secs(2)));
+        // The first request goes out at once, as on main: a server without
+        // progress reporting must not pay the idle grace for a plain outline.
+        let idle = if std::mem::take(&mut first) {
+            !client.progress_outstanding()
+        } else {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            client.wait_until_idle(left.min(Duration::from_secs(2)))
+        };
         let tree = match client.request(
             "textDocument/documentSymbol",
             json!({"textDocument": {"uri": uri}}),
@@ -612,10 +637,7 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             // ContentModified / ServerCancelled while loading: back off, ask again.
             Err(e) if is_retryable(&e) => {
                 if std::time::Instant::now() >= deadline {
-                    return Ok(Outline::Unknown {
-                        why: format!("{e} (server never finished loading)"),
-                        health: None,
-                    });
+                    return Err(format!("{e} (no usable answer before the deadline)"));
                 }
                 std::thread::sleep(Duration::from_millis(400));
                 continue;
@@ -626,7 +648,7 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
         }
-        match classify_empty(client, idle, true, deadline) {
+        match classify_empty(client, idle, true, deadline, &mut confirmed) {
             Empty::Real => return Ok(Outline::Ready(tree)),
             Empty::Unknown { why, health } => return Ok(Outline::Unknown { why, health }),
             Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
@@ -644,6 +666,7 @@ fn unknown_envelope(
     root: &str,
     why: &str,
     health: Option<Value>,
+    result: Value,
 ) -> Value {
     let mut envelope = json!({
         "query": format!("{kind:?}").to_lowercase(),
@@ -651,7 +674,7 @@ fn unknown_envelope(
         "server": server.command,
         "root": root,
         "ready": false,
-        "result": Value::Null,
+        "result": result,
         "warning": why,
     });
     if let Some(h) = health {

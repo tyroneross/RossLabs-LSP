@@ -305,6 +305,12 @@ impl Client {
             .or_else(|| self.workspace_warning.as_deref().map(|m| ("warning", m)))
     }
 
+    /// Whether any `$/progress` work is outstanding right now, as absorbed so far
+    /// (including notifications that arrived while the last request ran).
+    pub fn progress_outstanding(&self) -> bool {
+        !self.progress.is_empty()
+    }
+
     /// Whether the server says it still has background work (rust-analyzer's
     /// status `quiescent: false`). `None` when it never reports status, so the
     /// caller falls back to `$/progress` idleness.
