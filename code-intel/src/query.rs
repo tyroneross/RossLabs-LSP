@@ -299,8 +299,8 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
             run_with_client(kind, &file, &sel, &root, server, &mut clients[idx].1, raw)
         }
         (0, 0) if !unknown.is_empty() => Err(format!(
-            "unknown whether any file defines '{name}': the server could not outline {} of {} \
-             candidate files ({}). Retry once it has loaded, or use rg -w '{base}'",
+            "unknown whether any file defines '{name}': {} of {} candidate files could not be \
+             outlined ({}). Use rg -w '{base}', or retry if the reason is the server loading",
             unknown.len(),
             files.len(),
             unknown.first().map(String::as_str).unwrap_or("")
@@ -401,8 +401,9 @@ pub(crate) fn run_with_client(
     let result = match kind {
         Kind::Symbols => match outline(client, &uri)? {
             Outline::Ready(tree) => tree,
-            Outline::Unknown { why, health } => {
-                return Ok(unknown_envelope(kind, abs, server, root, &why, health, Value::Null));
+            Outline::Unknown { why, health, reply } => {
+                let result = if raw { reply } else { Value::Null };
+                return Ok(unknown_envelope(kind, abs, server, root, &why, health, result));
             }
         },
         Kind::Diagnostics => client.wait_diagnostics(&uri, Duration::from_secs(30))?,
@@ -417,7 +418,7 @@ pub(crate) fn run_with_client(
                 }
                 Selector::Symbol { path } => match outline(client, &uri)? {
                     Outline::Ready(tree) => selector::resolve_symbol(&tree, path)?,
-                    Outline::Unknown { why, health } => {
+                    Outline::Unknown { why, health, .. } => {
                         return Ok(unknown_envelope(kind, abs, server, root, &why, health, Value::Null));
                     }
                 },
@@ -480,7 +481,7 @@ pub(crate) fn run_with_client(
                     answer = a;
                     break;
                 }
-                match classify_empty(client, idle, trust_idle, deadline, &mut confirmed) {
+                match classify_empty(client, idle, trust_idle, true, deadline, &mut confirmed) {
                     Empty::Real => {
                         client.mark_proven_ready();
                         answer = a;
@@ -532,7 +533,11 @@ pub(crate) fn run_with_client(
 /// A file's symbol outline, or why it is not known yet.
 pub(crate) enum Outline {
     Ready(Value),
-    Unknown { why: String, health: Option<Value> },
+    Unknown { why: String, health: Option<Value>, reply: Value },
+}
+
+fn health_json_of(health: &str, message: &str) -> Option<Value> {
+    Some(json!({"health": health, "message": message}))
 }
 
 /// What an empty reply means, judged from what the server said during and
@@ -557,6 +562,7 @@ fn classify_empty(
     client: &Client,
     idle: bool,
     trust_idle: bool,
+    position: bool,
     deadline: std::time::Instant,
     confirmed: &mut bool,
 ) -> Empty {
@@ -565,11 +571,29 @@ fn classify_empty(
         .map(|(h, m)| (h, m.lines().find(|l| !l.trim().is_empty()).unwrap_or(m).trim().to_string()));
     // Progress outstanding after the reply outranks a cached status: a pooled
     // client can still hold "quiescent" from the previous query.
+    let health_json = health.as_ref().and_then(|(h, m)| health_json_of(h, m));
+    // Position queries (refs, def, hover) keep main's rule: only a server whose
+    // completed request is authoritative (`trust_idle`) can make "nothing" the
+    // answer. A workspace-wide status cannot prove one query finished: a cached
+    // or late status races the reply (Codex review rounds 5 and 6). Status still
+    // ends the wait early when the server reports degraded health.
     let busy = client.progress_outstanding()
-        || client.reports_busy().unwrap_or(!(idle && trust_idle));
-    let health_json = health
-        .as_ref()
-        .map(|(h, m)| json!({"health": h, "message": m}));
+        || if position {
+            !(idle && trust_idle)
+        } else {
+            client.reports_busy().unwrap_or(!(idle && trust_idle))
+        };
+    if position && busy {
+        if let (Some(false), Some((h, m))) = (client.reports_busy(), health.as_ref()) {
+            return Empty::Unknown {
+                why: format!(
+                    "the server returned nothing while reporting {h} health, so this is \
+                     unknown, not absent. It says: {m}"
+                ),
+                health: health_json,
+            };
+        }
+    }
     if !busy {
         // A status-backed healthy empty is asked again once: a status from before
         // this request (or one not yet sent) cannot alone make "nothing" the
@@ -648,9 +672,14 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             client.mark_proven_ready();
             return Ok(Outline::Ready(tree));
         }
-        match classify_empty(client, idle, true, deadline, &mut confirmed) {
-            Empty::Real => return Ok(Outline::Ready(tree)),
-            Empty::Unknown { why, health } => return Ok(Outline::Unknown { why, health }),
+        match classify_empty(client, idle, true, false, deadline, &mut confirmed) {
+            Empty::Real => {
+                client.mark_proven_ready();
+                return Ok(Outline::Ready(tree));
+            }
+            Empty::Unknown { why, health } => {
+                return Ok(Outline::Unknown { why, health, reply: tree })
+            }
             Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
         }
     }

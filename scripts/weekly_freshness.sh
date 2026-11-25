@@ -83,7 +83,7 @@ else:
             h["id"], h["installed"], ",".join(h["observed_versions"]), " ".join(h["reverify"])))
 r, err = load("routes")
 if not err and not (isinstance(r, dict) and isinstance(r.get("stale"), list)
-                    and all(isinstance(x, dict) and "id" in x for x in r["stale"])
+                    and all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in r["stale"])
                     and isinstance(r.get("total"), int) and "stale_days" in r
                     and isinstance(r.get("unverified", []), list)):
     err = "not checked (no stale list and total in output)"
