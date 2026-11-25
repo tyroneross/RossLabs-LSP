@@ -460,7 +460,14 @@ pub(crate) fn run_with_client(
             );
             let answer;
             let mut confirmed = false;
+            let mut busy_seen = false;
             loop {
+                // A server that was mid-progress when this wait began may answer the
+                // first request just after finishing with an early empty; such an
+                // empty must be confirmed by a second reply (Codex review round 10).
+                if client.progress_outstanding() {
+                    busy_seen = true;
+                }
                 let idle = client.wait_until_idle(Duration::from_secs(2));
                 let a = match client.request(method, params.clone()) {
                     Ok(a) => a,
@@ -482,6 +489,11 @@ pub(crate) fn run_with_client(
                     break;
                 }
                 match classify_empty(client, idle, trust_idle, true, deadline, &mut confirmed) {
+                    Empty::Real if std::mem::take(&mut busy_seen)
+                        && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
                     Empty::Real => {
                         client.mark_proven_ready();
                         answer = a;
@@ -653,16 +665,13 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             client.wait_until_idle(left.min(Duration::from_secs(2)))
         };
-        let tree = match client.request(
+        // A cancelled outline (ContentModified / ServerCancelled) is returned as
+        // the error it is, as on main. Retrying it opened false "no symbol" and
+        // false-empty paths (Codex review rounds 7 and 9).
+        let tree = client.request(
             "textDocument/documentSymbol",
             json!({"textDocument": {"uri": uri}}),
-        ) {
-            Ok(t) => t,
-            // A cancelled outline (ContentModified / ServerCancelled) is returned
-            // as the error it is, as on main. Retrying it opened false "no symbol"
-            // and false-empty paths (Codex review rounds 7 and 9).
-            Err(e) => return Err(e),
-        };
+        )?;
         // No `mark_proven_ready` here: an outline is syntax-only, so it says
         // nothing about whether semantic requests (refs, def) are ready yet,
         // and marking it would skip their idle grace (Codex review round 8).
