@@ -675,7 +675,10 @@ pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String>
         // No `mark_proven_ready` here: an outline is syntax-only, so it says
         // nothing about whether semantic requests (refs, def) are ready yet,
         // and marking it would skip their idle grace (Codex review round 8).
-        if tree.as_array().is_some_and(|a| !a.is_empty()) {
+        // Only null and [] are empty; any other shape (including a bare symbol
+        // object, which the selector handles) is the server's answer.
+        let empty = tree.is_null() || tree.as_array().is_some_and(|a| a.is_empty());
+        if !empty {
             return Ok(Outline::Ready(tree));
         }
         match classify_empty(client, idle, true, false, deadline, &mut confirmed) {
