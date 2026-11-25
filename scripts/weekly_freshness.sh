@@ -25,49 +25,76 @@ fi
 
 # stdout is JSON; stderr is kept apart so a warning never corrupts it.
 err_file=$(mktemp "${TMPDIR:-/tmp}/weekly-freshness.XXXXXX") || exit 0
-trap 'rm -f "$err_file"' EXIT
+trap 'rm -f "$err_file" "$err_file".*.json "$err_file".*.err' EXIT
 
-if ! stale_json=$("$BIN" compat --stale-days "$STALE_DAYS" --section "$SECTION" 2>"$err_file"); then
-  echo "$(date '+%F %T') weekly-freshness: compat failed: $(head -c 2000 "$err_file")"
-  exit 0
-fi
-if ! drift_json=$("$BIN" hooks doctor --drift --json 2>"$err_file"); then
-  echo "$(date '+%F %T') weekly-freshness: hooks doctor --drift failed: $(head -c 2000 "$err_file")"
-  exit 0
-fi
+# Each check runs on its own: one failure is reported with its own error and
+# never hides or fakes the others. Each check's output sits beside $err_file
+# ($err_file.NAME.json / .err) and goes with it on exit.
+work=$err_file
+check() {  # check NAME CMD...  -> $work/NAME.json, or $work/NAME.err on failure
+  local name=$1
+  shift
+  if ! "$@" >"$work.$name.json" 2>"$err_file"; then
+    head -c 2000 "$err_file" | tr '\n' ' ' >"$work.$name.err"
+    echo "$(date '+%F %T') weekly-freshness: $name failed: $(cat "$work.$name.err")"
+  fi
+}
+check compat "$BIN" compat --stale-days "$STALE_DAYS" --section "$SECTION"
+check drift "$BIN" hooks doctor --drift --json
+check routes "$BIN" route --stale-days "$ROUTE_STALE_DAYS"
+check doctor "$BIN" doctor
 
-if ! routes_json=$("$BIN" route --stale-days "$ROUTE_STALE_DAYS" 2>"$err_file"); then
-  echo "$(date '+%F %T') weekly-freshness: route --stale-days failed: $(head -c 2000 "$err_file")"
-  routes_json='{"stale":[],"total":0,"stale_days":0,"unavailable":true}'
-fi
-if ! doctor_json=$("$BIN" doctor 2>"$err_file"); then
-  echo "$(date '+%F %T') weekly-freshness: doctor failed: $(head -c 2000 "$err_file")"
-  doctor_json='{"servers":[]}'
-fi
+summary=$(/usr/bin/python3 -I - "$work" 2>&1 <<'PY'
+import json, os, sys
 
-summary=$(STALE="$stale_json" DRIFT="$drift_json" ROUTES="$routes_json" DOCTOR="$doctor_json" /usr/bin/python3 -I -c '
-import json, os
-s = json.loads(os.environ["STALE"]); d = json.loads(os.environ["DRIFT"])
-# Superseded records are history: count only the current ones.
-current = [r for r in s["records"] if not r.get("superseded_by")]
-stale = [r["id"] for r in current if r.get("freshness", {}).get("stale")]
-drift = [h for h in d["hosts"] if h["status"] == "drift"]
-parts = ["stale %d/%d current records (>%s days)" % (len(stale), len(current), s["stale_days"])]
-parts.append("drift %d host(s)" % len(drift))
-r = json.loads(os.environ["ROUTES"])
-if r.get("unavailable"):
-    parts.append("routes: not checked (binary has no route --stale-days; reinstall)")
+work = sys.argv[1]
+
+def load(name):
+    err = work + "." + name + ".err"
+    if os.path.exists(err):
+        return None, "not checked (" + open(err).read().strip()[:200] + ")"
+    try:
+        with open(work + "." + name + ".json") as f:
+            return json.load(f), None
+    except (OSError, ValueError) as e:
+        return None, "not checked (unreadable output: %s)" % e
+
+parts, extra = [], []
+s, err = load("compat")
+if err:
+    parts.append("compat records: " + err)
+else:
+    # Superseded records are history: count only the current ones.
+    current = [r for r in s["records"] if not r.get("superseded_by")]
+    stale = [r["id"] for r in current if r.get("freshness", {}).get("stale")]
+    parts.append("stale %d/%d current records (>%s days)" % (len(stale), len(current), s["stale_days"]))
+d, err = load("drift")
+if err:
+    parts.append("host drift: " + err)
+else:
+    drift = [h for h in d["hosts"] if h["status"] == "drift"]
+    parts.append("drift %d host(s)" % len(drift))
+    for h in drift:
+        extra.append("%s installed %s vs %s: refresh %s" % (
+            h["id"], h["installed"], ",".join(h["observed_versions"]), " ".join(h["reverify"])))
+r, err = load("routes")
+if err or not isinstance(r, dict) or "stale" not in r:
+    parts.append("routes: " + (err or "not checked (no stale list in output)"))
 else:
     parts.append("stale routes %d/%d (>%s days)%s" % (len(r["stale"]), r["total"], r["stale_days"],
         (": " + ",".join(x["id"] for x in r["stale"])) if r["stale"] else ""))
-dr = json.loads(os.environ["DOCTOR"])
-down = [x["language"] for x in dr.get("servers", []) if not x.get("ready")]
-parts.append("servers not ready: %s" % (",".join(down) if down else "none"))
-for h in drift:
-    parts.append("%s installed %s vs %s: refresh %s" % (
-        h["id"], h["installed"], ",".join(h["observed_versions"]), " ".join(h["reverify"])))
-print("; ".join(parts))
-' 2>&1) || summary="could not summarise: $summary"
+    if r.get("unverified"):
+        parts.append("unverified routes %d/%d" % (len(r["unverified"]), r["total"]))
+dr, err = load("doctor")
+servers = dr.get("servers") if isinstance(dr, dict) else None
+if err or not servers:
+    parts.append("servers: " + (err or "not checked (doctor listed no servers)"))
+else:
+    down = [x.get("language", "?") for x in servers if not x.get("ready")]
+    parts.append("servers not ready: %s" % (",".join(down) if down else "none"))
+print("; ".join(parts + extra))
+PY
+) || summary="could not summarise: $summary"
 
 echo "$(date '+%F %T') weekly-freshness: $summary"
 exit 0

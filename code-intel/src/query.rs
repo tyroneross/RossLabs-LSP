@@ -65,15 +65,22 @@ pub fn workspace_root(path: &std::path::Path) -> String {
         "Package.swift",
         "compile_commands.json",
     ];
-    let mut dir = if path.is_dir() {
+    let start = if path.is_dir() {
         Some(path)
     } else {
         path.parent()
     };
+    // A Rust file belongs to its Cargo workspace, whatever other markers sit
+    // between the file and its crate (a `src/package.json` must not win).
+    if path.extension().is_some_and(|e| e == "rs") {
+        if let Some(root) = start.and_then(cargo_workspace_root) {
+            return root.to_string_lossy().into_owned();
+        }
+    }
+    let mut dir = start;
     while let Some(d) = dir {
         if MARKERS.iter().any(|m| d.join(m).exists()) {
-            let root = cargo_workspace_root(d).unwrap_or(d);
-            return root.to_string_lossy().into_owned();
+            return d.to_string_lossy().into_owned();
         }
         dir = d.parent();
     }
@@ -83,72 +90,43 @@ pub fn workspace_root(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-/// The Cargo workspace a crate belongs to, found the way Cargo finds it.
+/// The Cargo workspace that owns the crate around `dir`, as Cargo itself
+/// resolves it.
 ///
-/// A crate inside a workspace has its own `Cargo.toml`, so the nearest marker is the
-/// crate, and rust-analyzer started there indexes one crate without its siblings: every
-/// cross-crate answer comes back empty or "still indexing". Cargo walks up to the
-/// nearest `Cargo.toml` with a `[workspace]` table; a crate that workspace lists under
-/// `exclude` stays its own root. The walk stops at the repository's `.git` so it never
-/// leaves the project. `None` when `dir` holds no `Cargo.toml` or no workspace claims it.
-fn cargo_workspace_root(dir: &std::path::Path) -> Option<&std::path::Path> {
-    if !dir.join("Cargo.toml").is_file() {
-        return None;
-    }
+/// A crate inside a workspace has its own `Cargo.toml`, so the nearest marker is
+/// the crate, and rust-analyzer started there indexes one crate without its
+/// siblings: every cross-crate answer came back empty or "still indexing"
+/// (Easy Terminal Rune pilot, 2026-11-24). Membership has rules a folder walk
+/// cannot reproduce (`members` globs, `exclude`, `package.workspace`, nested
+/// workspaces), so Cargo answers: `cargo locate-project --workspace` (~40 ms,
+/// offline). If Cargo is missing or rejects the manifest, the crate's own folder
+/// is the root: narrower answers, never another project's. `None` when no
+/// `Cargo.toml` sits between `dir` and the repository's `.git`.
+fn cargo_workspace_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut cur = Some(dir);
-    while let Some(d) = cur {
-        if let Ok(text) = std::fs::read_to_string(d.join("Cargo.toml")) {
-            if let Some(excludes) = workspace_excludes(&text) {
-                let rel = dir.strip_prefix(d).ok()?;
-                let excluded = excludes
-                    .iter()
-                    .any(|e| !e.is_empty() && rel.starts_with(std::path::Path::new(e)));
-                return if excluded { None } else { Some(d) };
-            }
+    let krate = loop {
+        let d = cur?;
+        if d.join("Cargo.toml").is_file() {
+            break d;
         }
         if d.join(".git").exists() {
             return None;
         }
         cur = d.parent();
-    }
-    None
-}
-
-/// The `exclude` paths of a manifest's `[workspace]` table, or `None` when the manifest
-/// has no `[workspace]` table. A line scan, not a TOML parser: it reads
-/// `exclude = ["a", "b"]` on one or several lines, which is how Cargo manifests write it.
-fn workspace_excludes(manifest: &str) -> Option<Vec<String>> {
-    let mut in_workspace = false;
-    let mut found = false;
-    let mut collecting = false;
-    let mut list = String::new();
-    for raw in manifest.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') && !collecting {
-            in_workspace = line == "[workspace]";
-            found |= in_workspace;
-            continue;
-        }
-        if !in_workspace {
-            continue;
-        }
-        if collecting {
-            list.push_str(line);
-            collecting = !line.contains(']');
-        } else if let Some(rest) = line.strip_prefix("exclude") {
-            if let Some(value) = rest.trim_start().strip_prefix('=') {
-                list.push_str(value);
-                collecting = !value.contains(']');
-            }
-        }
-    }
-    found.then(|| {
-        list.split('"')
-            .skip(1)
-            .step_by(2)
-            .map(|s| s.trim_end_matches('/').to_string())
-            .collect()
-    })
+    };
+    let out = std::process::Command::new("cargo")
+        .args(["locate-project", "--workspace", "--message-format", "plain", "--offline"])
+        .current_dir(krate)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let located = out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf));
+    Some(located.unwrap_or_else(|| krate.to_path_buf()))
 }
 
 /// Run one query and return a JSON envelope.
@@ -254,6 +232,7 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
     let mut clients: Vec<(&'static str, Client)> = Vec::new();
     let mut defining: Vec<(String, &'static registry::Server)> = Vec::new();
     let mut ambiguous: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     let mut last_err = String::new();
     for file in &files {
         let Some(server) = registry::for_path(file) else {
@@ -284,12 +263,18 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
         let Ok(uri) = client.open(file, language) else {
             continue;
         };
-        let tree = client
-            .request(
-                "textDocument/documentSymbol",
-                json!({"textDocument": {"uri": uri}}),
-            )
-            .unwrap_or(Value::Null);
+        let root = workspace_root(std::path::Path::new(file));
+        let tree = match outline(client, &uri, &root) {
+            Ok(Outline::Ready(tree)) => tree,
+            Ok(Outline::Unknown { why, .. }) => {
+                unknown.push(format!("{file}: {why}"));
+                continue;
+            }
+            Err(e) => {
+                unknown.push(format!("{file}: {e}"));
+                continue;
+            }
+        };
         match selector::resolve_symbol(&tree, &symbol_path) {
             Ok(_) => defining.push((file.clone(), server)),
             Err(e) if e.contains("ambiguous") => ambiguous.push(format!("{file}: {e}")),
@@ -314,6 +299,13 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
             let sel = Selector::Symbol { path: symbol_path };
             run_with_client(kind, &file, &sel, &root, server, &mut clients[idx].1, raw)
         }
+        (0, 0) if !unknown.is_empty() => Err(format!(
+            "unknown whether any file defines '{name}': the server could not outline {} of {} \
+             candidate files ({}). Retry once it has loaded, or use rg -w '{base}'",
+            unknown.len(),
+            files.len(),
+            unknown.first().map(String::as_str).unwrap_or("")
+        )),
         (0, 0) => Err(format!(
             "no file defines '{name}' among {} candidate files that mention it{}; pass --path <file> or use rg -w '{base}'",
             files.len(),
@@ -408,10 +400,12 @@ pub(crate) fn run_with_client(
     // Whether the server produced a usable answer rather than an early empty.
     let mut ready = true;
     let result = match kind {
-        Kind::Symbols => client.request(
-            "textDocument/documentSymbol",
-            json!({"textDocument": {"uri": uri}}),
-        )?,
+        Kind::Symbols => match outline(client, &uri, root)? {
+            Outline::Ready(tree) => tree,
+            Outline::Unknown { why, workspace_error } => {
+                return Ok(unknown_envelope(kind, abs, server, root, &why, workspace_error));
+            }
+        },
         Kind::Diagnostics => client.wait_diagnostics(&uri, Duration::from_secs(30))?,
         _ => {
             // Resolve the selector to a concrete position. A symbol path is
@@ -422,36 +416,12 @@ pub(crate) fn run_with_client(
                     let text = std::fs::read_to_string(abs).map_err(|e| e.to_string())?;
                     lsp::to_lsp_position(&text, *line, *col)?
                 }
-                Selector::Symbol { path } => {
-                    // A server still loading the workspace can answer the outline with
-                    // an empty list, which used to surface as "no symbol named X" for a
-                    // symbol the file defines (et-project-page `HostAction`, 2026-11-24).
-                    // Ask again while the outline is empty, and say "unknown" if the
-                    // budget runs out with the server still busy.
-                    let deadline = std::time::Instant::now() + INDEX_BUDGET;
-                    loop {
-                        let idle = client.wait_until_idle(Duration::from_secs(2));
-                        let tree = client.request(
-                            "textDocument/documentSymbol",
-                            json!({"textDocument": {"uri": uri}}),
-                        )?;
-                        let empty = tree.as_array().is_none_or(|a| a.is_empty());
-                        if let (true, Some(why)) = (empty, client.workspace_error()) {
-                            return Err(workspace_load_error(root, why));
-                        }
-                        match selector::resolve_symbol(&tree, path) {
-                            Ok(p) => break p,
-                            Err(_) if empty && std::time::Instant::now() < deadline => continue,
-                            Err(e) if empty && !idle => {
-                                return Err(format!(
-                                    "{e}: the server was still indexing and returned no outline, \
-                                     so this is unknown, not absent"
-                                ))
-                            }
-                            Err(e) => return Err(e),
-                        }
+                Selector::Symbol { path } => match outline(client, &uri, root)? {
+                    Outline::Ready(tree) => selector::resolve_symbol(&tree, path)?,
+                    Outline::Unknown { why, workspace_error } => {
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, workspace_error));
                     }
-                }
+                },
                 Selector::Whole => return Err("this query needs a symbol or position".into()),
             };
             let (method, extra) = match kind {
@@ -506,7 +476,9 @@ pub(crate) fn run_with_client(
                         server.command,
                         "typescript-language-server" | "vscode-css-language-server"
                     );
-                let broken = empty && client.workspace_error().is_some();
+                let broken = empty
+                    && (client.workspace_error().is_some()
+                        || (idle && client.workspace_warning().is_some()));
                 if !empty || completed_empty || broken || std::time::Instant::now() >= deadline {
                     ready = !empty || completed_empty;
                     if ready {
@@ -555,7 +527,11 @@ pub(crate) fn run_with_client(
     // An empty answer from a server that never finished indexing is unknown,
     // not negative. Say so rather than letting a caller treat it as fact.
     if empty && !ready {
-        envelope["warning"] = match client.workspace_error() {
+        let load = client
+            .workspace_error()
+            .or_else(|| client.workspace_warning())
+            .map(str::to_string);
+        envelope["warning"] = match load.as_deref() {
             Some(why) => {
                 envelope["workspace_error"] = json!(why);
                 json!(workspace_load_error(root, why))
@@ -566,6 +542,91 @@ pub(crate) fn run_with_client(
         };
     }
     Ok(envelope)
+}
+
+/// A file's symbol outline, or why it is not known yet.
+pub(crate) enum Outline {
+    Ready(Value),
+    Unknown { why: String, workspace_error: Option<String> },
+}
+
+/// Ask for a file's outline, again while the server is still working on the
+/// workspace.
+///
+/// An empty outline is ambiguous: a comment-only file has none, and a loading
+/// server answers `[]` too, which used to surface as "no symbol named X" for a
+/// symbol the file defines (et-project-page `HostAction`, 2026-11-24). An empty
+/// answer counts only once the server is done: rust-analyzer's status says
+/// quiescent, or a server without status reports no `$/progress` work. Busy
+/// retries back off and stop at `INDEX_BUDGET` with `Unknown`, never absence.
+pub(crate) fn outline(client: &mut Client, uri: &str, root: &str) -> Result<Outline, String> {
+    let deadline = std::time::Instant::now() + INDEX_BUDGET;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let idle = client.wait_until_idle(left.min(Duration::from_secs(2)));
+        let tree = client.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        )?;
+        if tree.as_array().is_some_and(|a| !a.is_empty()) {
+            client.mark_proven_ready();
+            return Ok(Outline::Ready(tree));
+        }
+        if let Some(why) = client.workspace_error() {
+            return Ok(Outline::Unknown {
+                why: workspace_load_error(root, why),
+                workspace_error: Some(why.to_string()),
+            });
+        }
+        // A standing warning with no progress outstanding is the server's answer:
+        // it could not load the project and will keep returning nothing.
+        if let (true, Some(why)) = (idle, client.workspace_warning()) {
+            let why = why.to_string();
+            return Ok(Outline::Unknown {
+                why: workspace_load_error(root, &why),
+                workspace_error: Some(why),
+            });
+        }
+        let busy = client.reports_busy().unwrap_or(!idle);
+        if !busy {
+            return Ok(Outline::Ready(tree));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(Outline::Unknown {
+                why: "the server was still indexing and returned no outline, so this is \
+                      unknown, not absent"
+                    .into(),
+                workspace_error: None,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// The envelope for a query whose answer is not known yet: same shape as a
+/// real answer, `ready: false`, the reason in `warning`, and the server's own
+/// load error when it gave one.
+fn unknown_envelope(
+    kind: Kind,
+    abs: &str,
+    server: &registry::Server,
+    root: &str,
+    why: &str,
+    workspace_error: Option<String>,
+) -> Value {
+    let mut envelope = json!({
+        "query": format!("{kind:?}").to_lowercase(),
+        "file": abs,
+        "server": server.command,
+        "root": root,
+        "ready": false,
+        "result": Value::Null,
+        "warning": why,
+    });
+    if let Some(e) = workspace_error {
+        envelope["workspace_error"] = json!(e);
+    }
+    envelope
 }
 
 /// The message for a workspace the server says it cannot load. Answers stay empty
@@ -779,46 +840,76 @@ mod tests {
         assert!(std::path::Path::new(&root).join("Cargo.toml").exists());
     }
 
-    /// The Easy Terminal layout that sent Rune queries to one crate (2026-11-24): an outer
-    /// workspace that excludes one crate, and a second workspace nested inside it.
+    /// The Easy Terminal layout that sent Rune queries to one crate (2026-11-24), plus
+    /// the manifests a folder walk misreads (Codex review, 2026-11-25). Cargo decides.
     #[test]
     fn cargo_crates_resolve_to_the_workspace_cargo_uses() {
-        let root = std::env::temp_dir().join(format!("lsp-cargo-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let tmp = std::env::temp_dir().join(format!("lsp-cargo-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&tmp).unwrap();
         let write = |rel: &str, text: &str| {
             let p = root.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         };
-        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let krate = |rel: &str, extra: &str| {
+            let name = rel.rsplit('/').next().unwrap();
+            write(
+                &format!("{rel}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n{extra}"),
+            );
+            write(&format!("{rel}/src/lib.rs"), "");
+        };
         write(
             "Cargo.toml",
-            "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/core\",\n]\nexclude = [\n  \"crates/model\", # standalone\n  \"vendor/\",\n]\n",
+            "[ workspace ]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\n  \"./crates/model\", # standalone\n  \"vendor/\",\n]\n",
         );
-        write("crates/core/Cargo.toml", "[package]\nname = \"core\"\n");
-        write("crates/model/Cargo.toml", "[package]\nname = \"model\"\n");
-        write("vendor/dep/Cargo.toml", "[package]\nname = \"dep\"\n");
+        krate("crates/core", "");
+        krate("crates/model", "");
+        krate("vendor/dep", "");
+        write("crates/core/src/package.json", "{}");
         write(
             "apps/pilot/Cargo.toml",
-            "[workspace]\nmembers = [\"crates/page\"]\nexclude = [\"vendor\"]\n",
+            "[workspace]\nmembers = [\"crates/page\"]\n",
         );
-        write("apps/pilot/crates/page/Cargo.toml", "[package]\nname = \"page\"\n");
-        write("apps/pilot/crates/page/src/lib.rs", "");
+        krate("apps/pilot/crates/page", "");
+        write("shared/Cargo.toml", "[workspace]\nmembers = [\"../apps/linked\"]\n");
+        krate("apps/linked", "workspace = \"../../shared\"\n");
         let at = |rel: &str| workspace_root(&root.join(rel).join("src/lib.rs"));
         let s = |rel: &str| {
             let p = if rel.is_empty() { root.clone() } else { root.join(rel) };
             p.to_string_lossy().into_owned()
         };
 
-        assert_eq!(at("crates/core"), s(""), "member resolves to the outer workspace");
-        assert_eq!(at("crates/model"), s("crates/model"), "an excluded crate stays its own root");
-        assert_eq!(at("vendor/dep"), s("vendor/dep"), "a trailing slash in exclude still matches");
+        assert_eq!(at("crates/core"), s(""), "a glob member resolves to the outer workspace, past src/package.json");
+        assert_eq!(at("crates/model"), s("crates/model"), "a ./-written exclude stays its own root");
+        assert_eq!(at("vendor/dep"), s("vendor/dep"), "a trailing-slash exclude stays its own root");
+        assert_eq!(at("apps/pilot/crates/page"), s("apps/pilot"), "the nearest [workspace] wins");
+        assert_eq!(at("apps/linked"), s("shared"), "package.workspace points past ancestry");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A crate inside a workspace folder that the workspace does not list: Cargo
+    /// rejects it, and the crate's own folder is the safe root.
+    #[test]
+    fn a_crate_cargo_rejects_falls_back_to_its_own_folder() {
+        let tmp = std::env::temp_dir().join(format!("lsp-cargo-stray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.join("tools/stray/src")).unwrap();
+        let root = std::fs::canonicalize(&tmp).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(
+            root.join("tools/stray/Cargo.toml"),
+            "[package]\nname = \"stray\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
         assert_eq!(
-            at("apps/pilot/crates/page"),
-            s("apps/pilot"),
-            "the nearest [workspace] wins over an outer one"
+            workspace_root(&root.join("tools/stray/src/lib.rs")),
+            root.join("tools/stray").to_string_lossy()
         );
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -833,15 +924,6 @@ mod tests {
             root.join("tool").to_string_lossy()
         );
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn workspace_excludes_ignores_other_tables() {
-        assert_eq!(workspace_excludes("[package]\nexclude = [\"x\"]\n"), None);
-        assert_eq!(
-            workspace_excludes("[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nexclude = [\"no\"]\n"),
-            Some(vec![])
-        );
     }
 
     #[test]

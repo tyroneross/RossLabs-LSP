@@ -13,7 +13,7 @@
       "mcp": "def {file, symbol}",
       "cli": "rosslabs-lsp def --symbol <name> [--path <root-or-file>]  |  rosslabs-lsp def <file>::<name>  |  rosslabs-lsp def <file>:<line>:<col>",
       "notes": "Compiler-accurate across files, re-exports and overloads, where grep matches every same-named string.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "references",
@@ -24,7 +24,7 @@
       "mcp": "refs {file, symbol}",
       "cli": "rosslabs-lsp refs --symbol <name> [--path <root-or-file>]  |  rosslabs-lsp refs <file>::<name>",
       "notes": "Each hit names its containing symbol. The declaration itself is excluded. An empty answer with \"ready\": false means unknown, not none.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "hover",
@@ -35,7 +35,7 @@
       "mcp": "hover {file, symbol}",
       "cli": "rosslabs-lsp hover --symbol <name> [--path <root-or-file>]  |  rosslabs-lsp hover <file>::<name>",
       "notes": "Returns the inferred type and documentation the compiler sees.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "diagnostics",
@@ -46,7 +46,7 @@
       "mcp": "diag {file}",
       "cli": "rosslabs-lsp diag <file>",
       "notes": "Whole-file query. Rust diagnostics can time out on a cold workspace; the build tool (cargo check, tsc) stays authoritative.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "symbols",
@@ -57,7 +57,7 @@
       "mcp": "symbols {file}",
       "cli": "rosslabs-lsp symbols <file>",
       "notes": "File outline. To find which file defines a name, use def/refs with --symbol and a directory --path.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "text-search",
@@ -68,7 +68,7 @@
       "mcp": "",
       "cli": "rg '<pattern>'",
       "notes": "Language servers do not index literals, comments, config or logs. Also fall back to rg when an LSP answer says \"ready\": false or the language has no server.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "python",
@@ -79,7 +79,7 @@
       "mcp": "doctor",
       "cli": "rosslabs-lsp doctor  (servers[language=python].ready)",
       "notes": "Fast (~0.2 s cold); never pooled by the daemon. Install: uv tool install ty.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "rust",
@@ -90,7 +90,7 @@
       "mcp": "doctor",
       "cli": "rosslabs-lsp doctor  (servers[language=rust].ready)",
       "notes": "The first refs call on a cold workspace took ~25 s; repeats take ~0.05 s while the daemon keeps it warm. Diagnostics can time out while indexing.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "swift",
@@ -101,7 +101,7 @@
       "mcp": "doctor",
       "cli": "rosslabs-lsp doctor  (servers[language=swift].ready)",
       "notes": "Pooled by the daemon. Functions carry argument labels (load(from:)); a bare name still resolves unless it is overloaded.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "typescript",
@@ -112,7 +112,7 @@
       "mcp": "doctor",
       "cli": "rosslabs-lsp doctor  (servers[language=typescript].ready and runtime.fallback_ready)",
       "notes": "Needs a TypeScript install with lib/tsserver.js (or ROSSLABS_LSP_TSSERVER_PATH). Not pooled: each CLI query pays ~2 s.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "css",
@@ -123,7 +123,7 @@
       "mcp": "diag {file}; doctor",
       "cli": "rosslabs-lsp diag <stylesheet>; rosslabs-lsp doctor",
       "notes": "Optional MIT-licensed vscode-langservers-extracted@4.10.0, using the VS Code CSS language service. Syntax/lint diagnostics are static; selector matches and layout require rendered checks.",
-      "reviewed": {"on": "2026-11-03", "source": "route text last changed in commit 2764760; not re-checked against the server since"}
+      "reviewed": {"on": "2026-11-03", "source": "route text last changed in commit 2764760; not re-checked against the server since", "verified": false}
     },
     {
       "id": "c",
@@ -134,7 +134,7 @@
       "mcp": "doctor",
       "cli": "rosslabs-lsp doctor  (servers[language=c].ready)",
       "notes": "Cross-file answers need compile_commands.json at the workspace root.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "other-language",
@@ -145,7 +145,7 @@
       "mcp": "",
       "cli": "rg -w '<name>'",
       "notes": "No server is registered, so queries are refused with \"no language server registered\".",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "rune-projects-page",
@@ -155,9 +155,9 @@
       "requires_any": ["rune", "et-rune-pilot", "et-project-page", "et-doc-view", "et-rune-kit", "et-rune-host", "pagehost", "hostaction"],
       "use": "def/refs from the et-rune-pilot workspace root; rg for JSON method names",
       "mcp": "refs {file, symbol}; def {file, symbol}",
-      "cli": "apps/et-rune-pilot/scripts/fetch-rune.sh fetch  (once per checkout)  |  rosslabs-lsp refs apps/et-rune-pilot/crates/et-project-page/src/lib.rs::<name>",
-      "notes": "Workspace: apps/et-rune-pilot (Rune pinned in rune.pin, checked out to vendor/rune by scripts/fetch-rune.sh. Without that checkout `cargo metadata` fails; on 2026-11-25 refs inside the pilot crates still answered, but Rune's own types may not resolve. A load failure the server reports comes back as workspace_error). Page = PageHost::view(ViewState) -> El in et-project-page; styled parts in et-rune-kit; documents in et-doc-view (DocView, RootedFile::save with a Revision check). Data in: ez-ptyd daemon over a Unix socket, one JSON line per request (project.list, task.list, workspace.snapshot); the page reads README itself; Files = files attached to the project's tasks, polled every 10 s; nothing watches the folder. Data out: HostAction lines the Swift app takes (start_agent, open_link) through the et-rune-host C bridge. Agents: read page state with `et projects where`, ask it to show a section/file/task with `et projects show`, open views with `et view open`, and add an item by writing the file in the project folder and attaching it with task.set_files or task.create. Method names are JSON strings: find them with rg, not refs. Tests: cargo test --offline --manifest-path apps/et-rune-pilot/Cargo.toml --workspace.",
-      "reviewed": {"on": "2026-11-25", "source": "source read of easy-terminal main on 2026-11-25 (et-project-page lib.rs, agent_link.rs, et-doc-view view.rs and rooted_file.rs, et-ui-model, rune.pin) and a live refs run that reproduced the missing vendor/rune failure"}
+      "cli": "apps/et-rune-pilot/scripts/fetch-rune.sh fetch  |  rosslabs-lsp refs apps/et-rune-pilot/crates/et-project-page/src/lib.rs::<name>",
+      "notes": "Workspace: apps/et-rune-pilot (Rune pinned in rune.pin, checked out to vendor/rune by scripts/fetch-rune.sh fetch, once per checkout. Without that checkout `cargo metadata` fails; on 2026-11-25 refs inside the pilot crates still answered, but Rune's own types may not resolve. A load failure the server reports comes back as workspace_error). Page = PageHost::view(ViewState) -> El in et-project-page; styled parts in et-rune-kit; documents in et-doc-view (DocView, RootedFile::save with a Revision check). Data in: ez-ptyd daemon over a Unix socket, one JSON line per request (project.list, task.list, workspace.snapshot); the page reads README itself; Files = files attached to the project's tasks, re-fetched on a timer (et-ui-model); nothing watches the folder. Data out: HostAction lines the Swift app takes (start_agent, open_link) through the et-rune-host C bridge. Agents: read page state with `et projects where`, ask it to show a section/file/task with `et projects show`, open views with `et view open`, and add an item by writing the file in the project folder and attaching it with task.set_files or task.create. Method names are JSON strings: find them with rg, not refs. Tests: cargo test --offline --manifest-path apps/et-rune-pilot/Cargo.toml --workspace.",
+      "reviewed": {"on": "2026-11-25", "source": "source read of easy-terminal main on 2026-11-25 (et-project-page lib.rs, agent_link.rs, et-doc-view view.rs and rooted_file.rs, et-ui-model, rune.pin) and a live refs run that reproduced the missing vendor/rune failure", "verified": true}
     },
     {
       "id": "rust-test-boundaries",
@@ -169,7 +169,7 @@
       "mcp": "def {file, symbol}; refs {file, symbol}",
       "cli": "rosslabs-lsp refs --symbol <name> --path <file>",
       "notes": "Read manifests/targets/features first. Private unit tests stay in their crate; integration tests use public APIs; shared support is dev-only. Record readiness and cfg/feature/platform scope: empty references do not prove absence across configurations. Rust indexing can execute build scripts/proc macros; use static source/Architect for no-execution reviews. LSP does not discover every test or prove behavior; transport failure means unknown.",
-      "reviewed": {"on": "2026-11-06", "source": "route text last changed in commit 07203e9; not re-checked against the server since"}
+      "reviewed": {"on": "2026-11-06", "source": "route text last changed in commit 07203e9; not re-checked against the server since", "verified": false}
     },
     {
       "id": "code-structure-across-languages",
@@ -180,7 +180,7 @@
       "mcp": "refs {file, symbol}; def {file, symbol}",
       "cli": "rosslabs-lsp refs --symbol <name> --path <root>; python3 <code-audit>/skills/code-principles/scripts/structure_delta.py <root>",
       "notes": "List references before renaming, inlining, extracting or removing a symbol. Go and Java have no server here: use rg -nw and say the search was textual. The same construct differs by language, and Code Audit's analyzer (runtime/complexity/src/main.rs) encodes each form: an else-if hangs under an else clause in Rust and TypeScript, is the alternative field in Java and Go, a direct child in Swift, and an orelse of one If at the same column in Python; `if let`, `if case` and `instanceof` patterns bind names only one branch reads; Go `a, b int` is two parameters; a Python method's self or cls and a Rust self are receivers, not parameters; Python `NAME = NAME` at module level is a deliberate rebind; JavaScript `x & x` coerces to a 32-bit integer; `x != x` is the NaN test. Grammar limits are recorded evidence: compat --section language-tooling.",
-      "reviewed": {"on": "2026-11-08", "source": "route text last changed in commit 5c3fc45; not re-checked against the server since"}
+      "reviewed": {"on": "2026-11-08", "source": "route text last changed in commit 5c3fc45; not re-checked against the server since", "verified": false}
     },
     {
       "id": "agent-hooks",
@@ -191,7 +191,7 @@
       "mcp": "compat {section: \"agent-hooks\"}; hooks_doctor",
       "cli": "rosslabs-lsp compat --section agent-hooks; rosslabs-lsp hooks doctor [--drift]; rosslabs-lsp compat refresh <registry.json> --section agent-hooks --host ID [--dry-run]",
       "notes": "Check before writing or changing hook configs on any host. `hooks doctor --drift` (MCP `drift: true`, default off) lists records to re-verify when an installed host version differs from the recorded one; `compat refresh` re-confirms them from local transcripts (no network). Builds older than the agent-hooks merge reject this section, and the error names the build date; reinstall to fix.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 2718654; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 2718654; not re-checked against the server since", "verified": false}
     },
     {
       "id": "acp-agents",
@@ -202,7 +202,7 @@
       "mcp": "acp_doctor",
       "cli": "rosslabs-lsp acp doctor [--agent <id>] [--json]",
       "notes": "Spawns each agent briefly and times initialize and session/new. --first-token costs tokens.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "terminal-input",
@@ -213,7 +213,7 @@
       "mcp": "compat {section: \"terminal-input\"}",
       "cli": "rosslabs-lsp compat --section terminal-input",
       "notes": "Recorded evidence only; an empty section means unknown.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "protocols",
@@ -224,7 +224,7 @@
       "mcp": "compat {section: \"protocols\"}",
       "cli": "rosslabs-lsp compat --section protocols",
       "notes": "Recorded evidence only; an empty section means unknown.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "environments",
@@ -235,7 +235,7 @@
       "mcp": "compat {section: \"environments\"}",
       "cli": "rosslabs-lsp compat --section environments",
       "notes": "Recorded evidence only; an empty section means unknown.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "build-dependencies",
@@ -246,7 +246,7 @@
       "mcp": "compat {section: \"build-dependencies\"}",
       "cli": "rosslabs-lsp compat --section build-dependencies",
       "notes": "Recorded evidence only; an empty section means unknown.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "ui-contracts",
@@ -257,7 +257,7 @@
       "mcp": "ui {file}; compat {section: \"ui-contracts\"}",
       "cli": "rosslabs-lsp ui <file>; rosslabs-lsp compat --section ui-contracts",
       "notes": "ui is a static scan and needs no language server.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "security-trust",
@@ -268,7 +268,7 @@
       "mcp": "compat {section: \"security-trust\"}",
       "cli": "rosslabs-lsp compat --section security-trust",
       "notes": "Recorded evidence only; an empty section means unknown.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "language-tooling",
@@ -279,7 +279,7 @@
       "mcp": "doctor; compat {section: \"language-tooling\"}",
       "cli": "rosslabs-lsp doctor; rosslabs-lsp compat --section language-tooling",
       "notes": "doctor also prints the build commit and date, so a stale install is visible.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "claude-code",
@@ -290,7 +290,7 @@
       "mcp": "def, refs, hover, diag, symbols, route, doctor (deferred: load with ToolSearch \"rosslabs-lsp\")",
       "cli": "rosslabs-lsp <query> ...",
       "notes": "MCP tools are deferred, so the model sees only names until ToolSearch loads them. The built-in LSP tool is only correct for languages with a registered lspServers plugin.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "codex",
@@ -301,7 +301,7 @@
       "mcp": "[mcp_servers.rosslabs-lsp] command = \"rosslabs-lsp\", args = [\"mcp\"]",
       "cli": "rosslabs-lsp refs --symbol <name>",
       "notes": "Codex has no native LSP. Register the server under the name rosslabs-lsp pointing at the current binary.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     },
     {
       "id": "other-hosts",
@@ -312,7 +312,7 @@
       "mcp": "",
       "cli": "rosslabs-lsp <query> ...  (JSON on stdout)",
       "notes": "Any host that can run a command can use the CLI; MCP-capable hosts can register `rosslabs-lsp mcp`.",
-      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since"}
+      "reviewed": {"on": "2026-10-28", "source": "route text last changed in commit 58c3bdf; not re-checked against the server since", "verified": false}
     }
   ]
 }

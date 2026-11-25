@@ -48,6 +48,13 @@ pub struct Client {
     workspace_error: Option<String>,
     /// Whether the last server status said no background work is pending.
     quiescent: bool,
+    /// Whether the server has sent any `experimental/serverStatus` at all. Only
+    /// then does `quiescent` mean anything.
+    status_seen: bool,
+    /// The message of the last status with health "warning". rust-analyzer reports
+    /// a failed `cargo metadata` this way, then answers every outline with null
+    /// (seen on the Rune pilot without `vendor/rune`, 2026-11-25).
+    workspace_warning: Option<String>,
     /// Open document versions. Pooled clients update an existing buffer with
     /// `didChange`; re-sending `didOpen` is invalid LSP and can return stale
     /// diagnostics after a file changes.
@@ -130,6 +137,8 @@ impl Client {
             saw_progress: false,
             workspace_error: None,
             quiescent: false,
+            status_seen: false,
+            workspace_warning: None,
             opened: HashMap::new(),
             parent_guard,
             pooled,
@@ -292,10 +301,25 @@ impl Client {
         self.workspace_error.as_deref().filter(|_| self.quiescent)
     }
 
+    /// The server's last "warning" status message, while it stands.
+    pub fn workspace_warning(&self) -> Option<&str> {
+        self.workspace_warning.as_deref()
+    }
+
+    /// Whether the server says it still has background work (rust-analyzer's
+    /// status `quiescent: false`). `None` when it never reports status, so the
+    /// caller falls back to `$/progress` idleness.
+    pub fn reports_busy(&self) -> Option<bool> {
+        self.status_seen.then_some(!self.quiescent)
+    }
+
     fn absorb_notification(&mut self, msg: &Value) {
         if msg.get("method").and_then(|v| v.as_str()) == Some("experimental/serverStatus") {
             if let Some(p) = msg.get("params") {
-                (self.quiescent, self.workspace_error) = server_status(p);
+                self.status_seen = true;
+                let (quiescent, error, warning) = server_status(p);
+                (self.quiescent, self.workspace_error, self.workspace_warning) =
+                    (quiescent, error, warning);
             }
             return;
         }
@@ -437,19 +461,23 @@ pub fn to_lsp_position(text: &str, line_1: usize, char_1: usize) -> Result<Value
     Ok(json!({"line": line_0, "character": utf16}))
 }
 
-/// `(quiescent, error message)` from an `experimental/serverStatus` notification's
-/// params. Only health "error" carries a message forward; "ok" and "warning" clear it.
-fn server_status(p: &Value) -> (bool, Option<String>) {
+/// `(quiescent, error message, warning message)` from an
+/// `experimental/serverStatus` notification's params. Health "error" fills the
+/// error, "warning" the warning; "ok" clears both.
+fn server_status(p: &Value) -> (bool, Option<String>, Option<String>) {
     let quiescent = p.get("quiescent").and_then(Value::as_bool).unwrap_or(false);
-    let error = (p.get("health").and_then(Value::as_str) == Some("error")).then(|| {
+    let health = p.get("health").and_then(Value::as_str);
+    let message = || {
         p.get("message")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .unwrap_or("the server reported error health with no message")
+            .unwrap_or("the server reported this health with no message")
             .to_string()
-    });
-    (quiescent, error)
+    };
+    let error = (health == Some("error")).then(message);
+    let warning = (health == Some("warning")).then(message);
+    (quiescent, error, warning)
 }
 
 #[cfg(test)]
@@ -457,13 +485,18 @@ mod tests {
     #[test]
     fn server_status_keeps_only_error_health() {
         use serde_json::json;
-        let (q, e) = super::server_status(&json!({"health": "error", "quiescent": true,
+        let (q, e, w) = super::server_status(&json!({"health": "error", "quiescent": true,
             "message": " Failed to load workspaces: patch location does not contain packages \n"}));
         assert!(q);
         assert_eq!(e.as_deref(), Some("Failed to load workspaces: patch location does not contain packages"));
-        assert_eq!(super::server_status(&json!({"health": "ok", "quiescent": false})), (false, None));
-        assert_eq!(super::server_status(&json!({"health": "warning", "quiescent": true})), (true, None));
-        let (_, e) = super::server_status(&json!({"health": "error", "quiescent": true}));
+        assert_eq!(w, None);
+        assert_eq!(super::server_status(&json!({"health": "ok", "quiescent": false})), (false, None, None));
+        // rust-analyzer's real report for a Cargo workspace it cannot read (2026-11-25).
+        let (q, e, w) = super::server_status(&json!({"health": "warning", "quiescent": false,
+            "message": "Failed to read Cargo metadata with dependencies for `/x/Cargo.toml`"}));
+        assert!(!q && e.is_none());
+        assert!(w.unwrap().starts_with("Failed to read Cargo metadata"));
+        let (_, e, _) = super::server_status(&json!({"health": "error", "quiescent": true}));
         assert!(e.unwrap().contains("no message"));
     }
 

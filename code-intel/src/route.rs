@@ -41,7 +41,10 @@ const STOPWORDS: &[&str] = &[
 fn score(route: &Value, query: &[String]) -> usize {
     // Optional scope terms prevent a specialized component route's generic
     // keywords (for example "unit tests") from hijacking another language.
-    if let Some(scope) = route["requires_any"].as_array() {
+    let exact_id = route["id"]
+        .as_str()
+        .is_some_and(|id| query.iter().any(|t| t.eq_ignore_ascii_case(id)));
+    if let (false, Some(scope)) = (exact_id, route["requires_any"].as_array()) {
         if !scope.iter().filter_map(Value::as_str).any(|term| {
             query.iter().any(|token| token.eq_ignore_ascii_case(term))
         }) {
@@ -114,33 +117,36 @@ pub fn lookup(query: &str) -> Value {
 /// and moves the date. A route with no readable date counts as stale.
 pub fn stale(days: u64, today: i64) -> Value {
     let doc = index();
-    let mut stale: Vec<(i64, Value)> = doc["routes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|r| {
-            let on = r["reviewed"]["on"].as_str().and_then(crate::compat::civil_days);
-            let age = on.map_or(i64::MAX, |d| today - d);
-            (age > days as i64).then(|| {
-                (
-                    age,
-                    json!({
-                        "id": r["id"],
-                        "reviewed": r["reviewed"],
-                        "age_days": on.map(|_| age),
-                    }),
-                )
-            })
-        })
-        .collect();
-    stale.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let routes = doc["routes"].as_array().cloned().unwrap_or_default();
+    // Undated routes sort first (oldest possible); dated ones by age, oldest first.
+    let mut stale: Vec<(Option<u64>, Value)> = Vec::new();
+    let mut unverified = Vec::new();
+    for r in &routes {
+        let on = r["reviewed"]["on"].as_str().and_then(review_date);
+        // A future date is a typo, not freshness: age 0 keeps it out of "stale".
+        let age = on.map(|d| u64::try_from(today - d).unwrap_or(0));
+        if age.is_none_or(|a| a > days) {
+            stale.push((age, json!({"id": r["id"], "reviewed": r["reviewed"], "age_days": age})));
+        }
+        if r["reviewed"]["verified"] != json!(true) {
+            unverified.push(r["id"].clone());
+        }
+    }
+    stale.sort_by_key(|(age, _)| std::cmp::Reverse(age.unwrap_or(u64::MAX)));
     json!({
         "stale_days": days,
         "today": crate::compat::civil_date(today),
-        "total": doc["routes"].as_array().map_or(0, Vec::len),
+        "total": routes.len(),
         "stale": stale.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "unverified": unverified,
     })
+}
+
+/// Days since the epoch for an exact, real calendar date (`YYYY-MM-DD`, nothing
+/// after it). `2026-02-31` and `2026-11-25junk` are rejected.
+pub fn review_date(s: &str) -> Option<i64> {
+    let d = (s.len() == 10).then(|| crate::compat::civil_days(s)).flatten()?;
+    (crate::compat::civil_date(d) == s).then_some(d)
 }
 
 /// Plain-text form for the CLI.
@@ -239,12 +245,16 @@ mod tests {
             }
             let on = r["reviewed"]["on"].as_str().unwrap_or("");
             assert!(
-                crate::compat::civil_days(on).is_some(),
+                review_date(on).is_some(),
                 "{id}: reviewed.on must be a YYYY-MM-DD date, got {on:?}"
             );
             assert!(
                 r["reviewed"]["source"].as_str().is_some_and(|s| !s.trim().is_empty()),
                 "{id}: reviewed.source must say what the date rests on"
+            );
+            assert!(
+                r["reviewed"]["verified"].is_boolean(),
+                "{id}: reviewed.verified must say whether the claim was checked (true) or only edited (false)"
             );
             assert!(
                 !r["keywords"].as_array().unwrap().is_empty(),
@@ -264,15 +274,37 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|r| r["reviewed"]["on"].as_str().and_then(crate::compat::civil_days))
+            .filter_map(|r| r["reviewed"]["on"].as_str().and_then(review_date))
             .max()
             .unwrap();
-        assert!(stale(0, newest)["stale"].as_array().unwrap().iter().all(|r| r["age_days"].as_i64().unwrap() > 0));
         assert_eq!(stale(3650, newest)["stale"].as_array().unwrap().len(), 0);
         let all = stale(0, newest + 1000);
-        let ages: Vec<i64> = all["stale"].as_array().unwrap().iter().map(|r| r["age_days"].as_i64().unwrap()).collect();
+        let ages: Vec<u64> = all["stale"].as_array().unwrap().iter().map(|r| r["age_days"].as_u64().unwrap()).collect();
         assert_eq!(ages.len(), all["total"].as_u64().unwrap() as usize);
         assert!(ages.windows(2).all(|w| w[0] >= w[1]), "oldest first: {ages:?}");
+        // Huge windows must not wrap into "everything is stale".
+        assert_eq!(stale(u64::MAX, newest)["stale"].as_array().unwrap().len(), 0);
+        assert_eq!(stale(i64::MAX as u64, newest)["stale"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn review_dates_must_be_real_and_exact() {
+        assert!(review_date("2026-11-25").is_some());
+        assert!(review_date("2024-02-29").is_some());
+        for bad in ["2026-02-31", "2026-11-25junk", "2026-13-01", "2026-1-05", ""] {
+            assert!(review_date(bad).is_none(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn a_route_is_found_by_its_own_id_despite_its_scope() {
+        let r = lookup("rune-projects-page");
+        assert_eq!(r["matches"][0]["id"], "rune-projects-page");
+        assert!(lookup("unit tests")["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["id"] != "rune-projects-page"));
     }
 
     #[test]
