@@ -72,7 +72,8 @@ pub fn workspace_root(path: &std::path::Path) -> String {
     };
     while let Some(d) = dir {
         if MARKERS.iter().any(|m| d.join(m).exists()) {
-            return d.to_string_lossy().into_owned();
+            let root = cargo_workspace_root(d).unwrap_or(d);
+            return root.to_string_lossy().into_owned();
         }
         dir = d.parent();
     }
@@ -80,6 +81,74 @@ pub fn workspace_root(path: &std::path::Path) -> String {
         .unwrap_or(std::path::Path::new("."))
         .to_string_lossy()
         .into_owned()
+}
+
+/// The Cargo workspace a crate belongs to, found the way Cargo finds it.
+///
+/// A crate inside a workspace has its own `Cargo.toml`, so the nearest marker is the
+/// crate, and rust-analyzer started there indexes one crate without its siblings: every
+/// cross-crate answer comes back empty or "still indexing". Cargo walks up to the
+/// nearest `Cargo.toml` with a `[workspace]` table; a crate that workspace lists under
+/// `exclude` stays its own root. The walk stops at the repository's `.git` so it never
+/// leaves the project. `None` when `dir` holds no `Cargo.toml` or no workspace claims it.
+fn cargo_workspace_root(dir: &std::path::Path) -> Option<&std::path::Path> {
+    if !dir.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if let Ok(text) = std::fs::read_to_string(d.join("Cargo.toml")) {
+            if let Some(excludes) = workspace_excludes(&text) {
+                let rel = dir.strip_prefix(d).ok()?;
+                let excluded = excludes
+                    .iter()
+                    .any(|e| !e.is_empty() && rel.starts_with(std::path::Path::new(e)));
+                return if excluded { None } else { Some(d) };
+            }
+        }
+        if d.join(".git").exists() {
+            return None;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// The `exclude` paths of a manifest's `[workspace]` table, or `None` when the manifest
+/// has no `[workspace]` table. A line scan, not a TOML parser: it reads
+/// `exclude = ["a", "b"]` on one or several lines, which is how Cargo manifests write it.
+fn workspace_excludes(manifest: &str) -> Option<Vec<String>> {
+    let mut in_workspace = false;
+    let mut found = false;
+    let mut collecting = false;
+    let mut list = String::new();
+    for raw in manifest.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && !collecting {
+            in_workspace = line == "[workspace]";
+            found |= in_workspace;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if collecting {
+            list.push_str(line);
+            collecting = !line.contains(']');
+        } else if let Some(rest) = line.strip_prefix("exclude") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                list.push_str(value);
+                collecting = !value.contains(']');
+            }
+        }
+    }
+    found.then(|| {
+        list.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.trim_end_matches('/').to_string())
+            .collect()
+    })
 }
 
 /// Run one query and return a JSON envelope.
@@ -354,11 +423,31 @@ pub(crate) fn run_with_client(
                     lsp::to_lsp_position(&text, *line, *col)?
                 }
                 Selector::Symbol { path } => {
-                    let tree = client.request(
-                        "textDocument/documentSymbol",
-                        json!({"textDocument": {"uri": uri}}),
-                    )?;
-                    selector::resolve_symbol(&tree, path)?
+                    // A server still loading the workspace can answer the outline with
+                    // an empty list, which used to surface as "no symbol named X" for a
+                    // symbol the file defines (et-project-page `HostAction`, 2026-11-24).
+                    // Ask again while the outline is empty, and say "unknown" if the
+                    // budget runs out with the server still busy.
+                    let deadline = std::time::Instant::now() + INDEX_BUDGET;
+                    loop {
+                        let idle = client.wait_until_idle(Duration::from_secs(2));
+                        let tree = client.request(
+                            "textDocument/documentSymbol",
+                            json!({"textDocument": {"uri": uri}}),
+                        )?;
+                        let empty = tree.as_array().is_none_or(|a| a.is_empty());
+                        match selector::resolve_symbol(&tree, path) {
+                            Ok(p) => break p,
+                            Err(_) if empty && std::time::Instant::now() < deadline => continue,
+                            Err(e) if empty && !idle => {
+                                return Err(format!(
+                                    "{e}: the server was still indexing and returned no outline, \
+                                     so this is unknown, not absent"
+                                ))
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
                 Selector::Whole => return Err("this query needs a symbol or position".into()),
             };
@@ -668,6 +757,71 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         let root = workspace_root(&here.join("src").join("query.rs"));
         assert!(std::path::Path::new(&root).join("Cargo.toml").exists());
+    }
+
+    /// The Easy Terminal layout that sent Rune queries to one crate (2026-11-24): an outer
+    /// workspace that excludes one crate, and a second workspace nested inside it.
+    #[test]
+    fn cargo_crates_resolve_to_the_workspace_cargo_uses() {
+        let root = std::env::temp_dir().join(format!("lsp-cargo-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/core\",\n]\nexclude = [\n  \"crates/model\", # standalone\n  \"vendor/\",\n]\n",
+        );
+        write("crates/core/Cargo.toml", "[package]\nname = \"core\"\n");
+        write("crates/model/Cargo.toml", "[package]\nname = \"model\"\n");
+        write("vendor/dep/Cargo.toml", "[package]\nname = \"dep\"\n");
+        write(
+            "apps/pilot/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/page\"]\nexclude = [\"vendor\"]\n",
+        );
+        write("apps/pilot/crates/page/Cargo.toml", "[package]\nname = \"page\"\n");
+        write("apps/pilot/crates/page/src/lib.rs", "");
+        let at = |rel: &str| workspace_root(&root.join(rel).join("src/lib.rs"));
+        let s = |rel: &str| {
+            let p = if rel.is_empty() { root.clone() } else { root.join(rel) };
+            p.to_string_lossy().into_owned()
+        };
+
+        assert_eq!(at("crates/core"), s(""), "member resolves to the outer workspace");
+        assert_eq!(at("crates/model"), s("crates/model"), "an excluded crate stays its own root");
+        assert_eq!(at("vendor/dep"), s("vendor/dep"), "a trailing slash in exclude still matches");
+        assert_eq!(
+            at("apps/pilot/crates/page"),
+            s("apps/pilot"),
+            "the nearest [workspace] wins over an outer one"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_crate_with_no_workspace_above_it_is_its_own_root() {
+        let root = std::env::temp_dir().join(format!("lsp-cargo-solo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("tool/src")).unwrap();
+        std::fs::write(root.join("tool/Cargo.toml"), "[package]\nname = \"tool\"\n").unwrap();
+        assert_eq!(
+            workspace_root(&root.join("tool/src/main.rs")),
+            root.join("tool").to_string_lossy()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_excludes_ignores_other_tables() {
+        assert_eq!(workspace_excludes("[package]\nexclude = [\"x\"]\n"), None);
+        assert_eq!(
+            workspace_excludes("[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nexclude = [\"no\"]\n"),
+            Some(vec![])
+        );
     }
 
     #[test]
