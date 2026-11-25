@@ -41,6 +41,13 @@ pub struct Client {
     /// pure latency on every subsequent query — it was the whole 1.5s floor on
     /// warm daemon queries until this flag existed.
     proven_ready: bool,
+    /// rust-analyzer's own verdict on the workspace (`experimental/serverStatus`,
+    /// health "error"), e.g. Cargo could not load a path dependency. While set, the
+    /// server will never index, so waiting out the budget only delays the real
+    /// reason; a later "ok" status clears it.
+    workspace_error: Option<String>,
+    /// Whether the last server status said no background work is pending.
+    quiescent: bool,
     /// Open document versions. Pooled clients update an existing buffer with
     /// `didChange`; re-sending `didOpen` is invalid LSP and can return stale
     /// diagnostics after a file changes.
@@ -121,6 +128,8 @@ impl Client {
             progress: Vec::new(),
             proven_ready: false,
             saw_progress: false,
+            workspace_error: None,
+            quiescent: false,
             opened: HashMap::new(),
             parent_guard,
             pooled,
@@ -138,7 +147,10 @@ impl Client {
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "publishDiagnostics": {},
                             "definition": {}, "references": {}, "hover": {}
-                        }
+                        },
+                        // rust-analyzer reports whether the workspace loaded
+                        // (lsp-extensions.md, "Server Status"); other servers ignore it.
+                        "experimental": { "serverStatusNotification": true }
                     }
                 }),
             )
@@ -274,7 +286,19 @@ impl Client {
         self.proven_ready = true;
     }
 
+    /// The server's own report that it cannot load this workspace, once it has
+    /// stopped working on it. `None` while it is still busy or healthy.
+    pub fn workspace_error(&self) -> Option<&str> {
+        self.workspace_error.as_deref().filter(|_| self.quiescent)
+    }
+
     fn absorb_notification(&mut self, msg: &Value) {
+        if msg.get("method").and_then(|v| v.as_str()) == Some("experimental/serverStatus") {
+            if let Some(p) = msg.get("params") {
+                (self.quiescent, self.workspace_error) = server_status(p);
+            }
+            return;
+        }
         if msg.get("method").and_then(|v| v.as_str()) == Some("$/progress") {
             if let Some(p) = msg.get("params") {
                 let token = p.get("token").map(|t| t.to_string()).unwrap_or_default();
@@ -413,8 +437,36 @@ pub fn to_lsp_position(text: &str, line_1: usize, char_1: usize) -> Result<Value
     Ok(json!({"line": line_0, "character": utf16}))
 }
 
+/// `(quiescent, error message)` from an `experimental/serverStatus` notification's
+/// params. Only health "error" carries a message forward; "ok" and "warning" clear it.
+fn server_status(p: &Value) -> (bool, Option<String>) {
+    let quiescent = p.get("quiescent").and_then(Value::as_bool).unwrap_or(false);
+    let error = (p.get("health").and_then(Value::as_str) == Some("error")).then(|| {
+        p.get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("the server reported error health with no message")
+            .to_string()
+    });
+    (quiescent, error)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_status_keeps_only_error_health() {
+        use serde_json::json;
+        let (q, e) = super::server_status(&json!({"health": "error", "quiescent": true,
+            "message": " Failed to load workspaces: patch location does not contain packages \n"}));
+        assert!(q);
+        assert_eq!(e.as_deref(), Some("Failed to load workspaces: patch location does not contain packages"));
+        assert_eq!(super::server_status(&json!({"health": "ok", "quiescent": false})), (false, None));
+        assert_eq!(super::server_status(&json!({"health": "warning", "quiescent": true})), (true, None));
+        let (_, e) = super::server_status(&json!({"health": "error", "quiescent": true}));
+        assert!(e.unwrap().contains("no message"));
+    }
+
     use super::*;
 
     #[test]

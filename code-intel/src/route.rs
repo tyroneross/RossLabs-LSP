@@ -108,6 +108,41 @@ pub fn lookup(query: &str) -> Value {
     out
 }
 
+/// Routes whose `reviewed.on` date is more than `days` before `today` (days since
+/// 1970-01-01, as `compat::today_days`), oldest first. A route is a claim about how a
+/// server or host behaves; past the window it is unverified until someone re-checks it
+/// and moves the date. A route with no readable date counts as stale.
+pub fn stale(days: u64, today: i64) -> Value {
+    let doc = index();
+    let mut stale: Vec<(i64, Value)> = doc["routes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let on = r["reviewed"]["on"].as_str().and_then(crate::compat::civil_days);
+            let age = on.map_or(i64::MAX, |d| today - d);
+            (age > days as i64).then(|| {
+                (
+                    age,
+                    json!({
+                        "id": r["id"],
+                        "reviewed": r["reviewed"],
+                        "age_days": on.map(|_| age),
+                    }),
+                )
+            })
+        })
+        .collect();
+    stale.sort_by_key(|x| std::cmp::Reverse(x.0));
+    json!({
+        "stale_days": days,
+        "today": crate::compat::civil_date(today),
+        "total": doc["routes"].as_array().map_or(0, Vec::len),
+        "stale": stale.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    })
+}
+
 /// Plain-text form for the CLI.
 pub fn text(result: &Value) -> String {
     let mut s = String::new();
@@ -202,6 +237,15 @@ mod tests {
             for key in ["topic", "use", "mcp", "cli", "notes"] {
                 assert!(r[key].is_string(), "{id}: {key} must be a string");
             }
+            let on = r["reviewed"]["on"].as_str().unwrap_or("");
+            assert!(
+                crate::compat::civil_days(on).is_some(),
+                "{id}: reviewed.on must be a YYYY-MM-DD date, got {on:?}"
+            );
+            assert!(
+                r["reviewed"]["source"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{id}: reviewed.source must say what the date rests on"
+            );
             assert!(
                 !r["keywords"].as_array().unwrap().is_empty(),
                 "{id}: no keywords"
@@ -212,6 +256,23 @@ mod tests {
                 assert!(terms.iter().all(|term| term.as_str().is_some_and(|s| !s.is_empty())));
             }
         }
+    }
+
+    #[test]
+    fn stale_lists_routes_past_the_window_oldest_first() {
+        let newest = index()["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["reviewed"]["on"].as_str().and_then(crate::compat::civil_days))
+            .max()
+            .unwrap();
+        assert!(stale(0, newest)["stale"].as_array().unwrap().iter().all(|r| r["age_days"].as_i64().unwrap() > 0));
+        assert_eq!(stale(3650, newest)["stale"].as_array().unwrap().len(), 0);
+        let all = stale(0, newest + 1000);
+        let ages: Vec<i64> = all["stale"].as_array().unwrap().iter().map(|r| r["age_days"].as_i64().unwrap()).collect();
+        assert_eq!(ages.len(), all["total"].as_u64().unwrap() as usize);
+        assert!(ages.windows(2).all(|w| w[0] >= w[1]), "oldest first: {ages:?}");
     }
 
     #[test]

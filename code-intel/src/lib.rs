@@ -169,6 +169,12 @@ fn route_cli(args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "--markdown") {
         return Ok(route::markdown().trim_end().to_string());
     }
+    if let Some(days) = flag_value(args, "--stale-days")? {
+        let days: u64 = days
+            .parse()
+            .map_err(|_| format!("--stale-days needs a whole number of days, got {days}"))?;
+        return pretty(&route::stale(days, compat::today_days()));
+    }
     let json = args.iter().any(|a| a == "--json");
     if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--json") {
         return Err(format!("unknown route option {bad}"));

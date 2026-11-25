@@ -436,6 +436,9 @@ pub(crate) fn run_with_client(
                             json!({"textDocument": {"uri": uri}}),
                         )?;
                         let empty = tree.as_array().is_none_or(|a| a.is_empty());
+                        if let (true, Some(why)) = (empty, client.workspace_error()) {
+                            return Err(workspace_load_error(root, why));
+                        }
                         match selector::resolve_symbol(&tree, path) {
                             Ok(p) => break p,
                             Err(_) if empty && std::time::Instant::now() < deadline => continue,
@@ -503,7 +506,8 @@ pub(crate) fn run_with_client(
                         server.command,
                         "typescript-language-server" | "vscode-css-language-server"
                     );
-                if !empty || completed_empty || std::time::Instant::now() >= deadline {
+                let broken = empty && client.workspace_error().is_some();
+                if !empty || completed_empty || broken || std::time::Instant::now() >= deadline {
                     ready = !empty || completed_empty;
                     if ready {
                         client.mark_proven_ready();
@@ -551,11 +555,27 @@ pub(crate) fn run_with_client(
     // An empty answer from a server that never finished indexing is unknown,
     // not negative. Say so rather than letting a caller treat it as fact.
     if empty && !ready {
-        envelope["warning"] = json!(
-            "server was still indexing when queried; an empty result here means \"unknown\", not \"none\""
-        );
+        envelope["warning"] = match client.workspace_error() {
+            Some(why) => {
+                envelope["workspace_error"] = json!(why);
+                json!(workspace_load_error(root, why))
+            }
+            None => json!(
+                "server was still indexing when queried; an empty result here means \"unknown\", not \"none\""
+            ),
+        };
     }
     Ok(envelope)
+}
+
+/// The message for a workspace the server says it cannot load. Answers stay empty
+/// until the project loads, so the caller needs the server's reason, not "indexing".
+fn workspace_load_error(root: &str, why: &str) -> String {
+    let first = why.lines().find(|l| !l.trim().is_empty()).unwrap_or(why).trim();
+    format!(
+        "the server could not load the workspace at {root}, so every answer is unknown until \
+         it loads: {first}"
+    )
 }
 
 /// Reduce LSP locations to what a caller acts on: a repo-relative path, a
