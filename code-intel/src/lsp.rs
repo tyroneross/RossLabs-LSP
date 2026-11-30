@@ -41,6 +41,20 @@ pub struct Client {
     /// pure latency on every subsequent query — it was the whole 1.5s floor on
     /// warm daemon queries until this flag existed.
     proven_ready: bool,
+    /// rust-analyzer's own verdict on the workspace (`experimental/serverStatus`,
+    /// health "error"), e.g. Cargo could not load a path dependency. While set, the
+    /// server will never index, so waiting out the budget only delays the real
+    /// reason; a later "ok" status clears it.
+    workspace_error: Option<String>,
+    /// Whether the last server status said no background work is pending.
+    quiescent: bool,
+    /// Whether the server has sent any `experimental/serverStatus` at all. Only
+    /// then does `quiescent` mean anything.
+    status_seen: bool,
+    /// The message of the last status with health "warning". rust-analyzer reports
+    /// a failed `cargo metadata` this way, then answers every outline with null
+    /// (seen on the Rune pilot without `vendor/rune`, 2026-11-25).
+    workspace_warning: Option<String>,
     /// Open document versions. Pooled clients update an existing buffer with
     /// `didChange`; re-sending `didOpen` is invalid LSP and can return stale
     /// diagnostics after a file changes.
@@ -121,6 +135,10 @@ impl Client {
             progress: Vec::new(),
             proven_ready: false,
             saw_progress: false,
+            workspace_error: None,
+            quiescent: false,
+            status_seen: false,
+            workspace_warning: None,
             opened: HashMap::new(),
             parent_guard,
             pooled,
@@ -138,7 +156,10 @@ impl Client {
                             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "publishDiagnostics": {},
                             "definition": {}, "references": {}, "hover": {}
-                        }
+                        },
+                        // rust-analyzer reports whether the workspace loaded
+                        // (lsp-extensions.md, "Server Status"); other servers ignore it.
+                        "experimental": { "serverStatusNotification": true }
                     }
                 }),
             )
@@ -274,7 +295,39 @@ impl Client {
         self.proven_ready = true;
     }
 
+    /// The server's last non-ok status as `(health, message)`: "error" before
+    /// "warning". It describes the server, not this answer: a caller uses it to
+    /// explain an empty reply, never to claim what went wrong.
+    pub fn health_note(&self) -> Option<(&'static str, &str)> {
+        self.workspace_error
+            .as_deref()
+            .map(|m| ("error", m))
+            .or_else(|| self.workspace_warning.as_deref().map(|m| ("warning", m)))
+    }
+
+    /// Whether any `$/progress` work is outstanding right now, as absorbed so far
+    /// (including notifications that arrived while the last request ran).
+    pub fn progress_outstanding(&self) -> bool {
+        !self.progress.is_empty()
+    }
+
+    /// Whether the server says it still has background work (rust-analyzer's
+    /// status `quiescent: false`). `None` when it never reports status, so the
+    /// caller falls back to `$/progress` idleness.
+    pub fn reports_busy(&self) -> Option<bool> {
+        self.status_seen.then_some(!self.quiescent)
+    }
+
     fn absorb_notification(&mut self, msg: &Value) {
+        if msg.get("method").and_then(|v| v.as_str()) == Some("experimental/serverStatus") {
+            if let Some(p) = msg.get("params") {
+                self.status_seen = true;
+                let (quiescent, error, warning) = server_status(p);
+                (self.quiescent, self.workspace_error, self.workspace_warning) =
+                    (quiescent, error, warning);
+            }
+            return;
+        }
         if msg.get("method").and_then(|v| v.as_str()) == Some("$/progress") {
             if let Some(p) = msg.get("params") {
                 let token = p.get("token").map(|t| t.to_string()).unwrap_or_default();
@@ -413,8 +466,45 @@ pub fn to_lsp_position(text: &str, line_1: usize, char_1: usize) -> Result<Value
     Ok(json!({"line": line_0, "character": utf16}))
 }
 
+/// `(quiescent, error message, warning message)` from an
+/// `experimental/serverStatus` notification's params. Health "error" fills the
+/// error, "warning" the warning; "ok" clears both.
+fn server_status(p: &Value) -> (bool, Option<String>, Option<String>) {
+    let quiescent = p.get("quiescent").and_then(Value::as_bool).unwrap_or(false);
+    let health = p.get("health").and_then(Value::as_str);
+    let message = || {
+        p.get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("the server reported this health with no message")
+            .to_string()
+    };
+    let error = (health == Some("error")).then(message);
+    let warning = (health == Some("warning")).then(message);
+    (quiescent, error, warning)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_status_keeps_only_error_health() {
+        use serde_json::json;
+        let (q, e, w) = super::server_status(&json!({"health": "error", "quiescent": true,
+            "message": " Failed to load workspaces: patch location does not contain packages \n"}));
+        assert!(q);
+        assert_eq!(e.as_deref(), Some("Failed to load workspaces: patch location does not contain packages"));
+        assert_eq!(w, None);
+        assert_eq!(super::server_status(&json!({"health": "ok", "quiescent": false})), (false, None, None));
+        // rust-analyzer's real report for a Cargo workspace it cannot read (2026-11-25).
+        let (q, e, w) = super::server_status(&json!({"health": "warning", "quiescent": false,
+            "message": "Failed to read Cargo metadata with dependencies for `/x/Cargo.toml`"}));
+        assert!(!q && e.is_none());
+        assert!(w.unwrap().starts_with("Failed to read Cargo metadata"));
+        let (_, e, _) = super::server_status(&json!({"health": "error", "quiescent": true}));
+        assert!(e.unwrap().contains("no message"));
+    }
+
     use super::*;
 
     #[test]

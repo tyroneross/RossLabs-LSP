@@ -65,11 +65,19 @@ pub fn workspace_root(path: &std::path::Path) -> String {
         "Package.swift",
         "compile_commands.json",
     ];
-    let mut dir = if path.is_dir() {
+    let start = if path.is_dir() {
         Some(path)
     } else {
         path.parent()
     };
+    // A Rust file belongs to its Cargo workspace, whatever other markers sit
+    // between the file and its crate (a `src/package.json` must not win).
+    if path.extension().is_some_and(|e| e == "rs") {
+        if let Some(root) = start.and_then(cargo_workspace_root) {
+            return root.to_string_lossy().into_owned();
+        }
+    }
+    let mut dir = start;
     while let Some(d) = dir {
         if MARKERS.iter().any(|m| d.join(m).exists()) {
             return d.to_string_lossy().into_owned();
@@ -80,6 +88,45 @@ pub fn workspace_root(path: &std::path::Path) -> String {
         .unwrap_or(std::path::Path::new("."))
         .to_string_lossy()
         .into_owned()
+}
+
+/// The Cargo workspace that owns the crate around `dir`, as Cargo itself
+/// resolves it.
+///
+/// A crate inside a workspace has its own `Cargo.toml`, so the nearest marker is
+/// the crate, and rust-analyzer started there indexes one crate without its
+/// siblings: every cross-crate answer came back empty or "still indexing"
+/// (Easy Terminal Rune pilot, 2026-11-24). Membership has rules a folder walk
+/// cannot reproduce (`members` globs, `exclude`, `package.workspace`, nested
+/// workspaces), so Cargo answers: `cargo locate-project --workspace` (~40 ms,
+/// offline). If Cargo is missing or rejects the manifest, the crate's own folder
+/// is the root: narrower answers, never another project's. `None` when no
+/// `Cargo.toml` sits between `dir` and the repository's `.git`.
+fn cargo_workspace_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = Some(dir);
+    let krate = loop {
+        let d = cur?;
+        if d.join("Cargo.toml").is_file() {
+            break d;
+        }
+        if d.join(".git").exists() {
+            return None;
+        }
+        cur = d.parent();
+    };
+    let out = std::process::Command::new("cargo")
+        .args(["locate-project", "--workspace", "--message-format", "plain", "--offline"])
+        .current_dir(krate)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let located = out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf));
+    Some(located.unwrap_or_else(|| krate.to_path_buf()))
 }
 
 /// Run one query and return a JSON envelope.
@@ -185,6 +232,7 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
     let mut clients: Vec<(&'static str, Client)> = Vec::new();
     let mut defining: Vec<(String, &'static registry::Server)> = Vec::new();
     let mut ambiguous: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     let mut last_err = String::new();
     for file in &files {
         let Some(server) = registry::for_path(file) else {
@@ -215,12 +263,17 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
         let Ok(uri) = client.open(file, language) else {
             continue;
         };
-        let tree = client
-            .request(
-                "textDocument/documentSymbol",
-                json!({"textDocument": {"uri": uri}}),
-            )
-            .unwrap_or(Value::Null);
+        let tree = match outline(client, &uri) {
+            Ok(Outline::Ready(tree)) => tree,
+            Ok(Outline::Unknown { why, .. }) => {
+                unknown.push(format!("{file}: {why}"));
+                continue;
+            }
+            Err(e) => {
+                unknown.push(format!("{file}: {e}"));
+                continue;
+            }
+        };
         match selector::resolve_symbol(&tree, &symbol_path) {
             Ok(_) => defining.push((file.clone(), server)),
             Err(e) if e.contains("ambiguous") => ambiguous.push(format!("{file}: {e}")),
@@ -245,6 +298,13 @@ pub fn run_named(kind: Kind, name: &str, path: Option<&str>, raw: bool) -> Resul
             let sel = Selector::Symbol { path: symbol_path };
             run_with_client(kind, &file, &sel, &root, server, &mut clients[idx].1, raw)
         }
+        (0, 0) if !unknown.is_empty() => Err(format!(
+            "unknown whether any file defines '{name}': {} of {} candidate files could not be \
+             outlined ({}). Use rg -w '{base}', or retry if the reason is the server loading",
+            unknown.len(),
+            files.len(),
+            unknown.first().map(String::as_str).unwrap_or("")
+        )),
         (0, 0) => Err(format!(
             "no file defines '{name}' among {} candidate files that mention it{}; pass --path <file> or use rg -w '{base}'",
             files.len(),
@@ -337,12 +397,15 @@ pub(crate) fn run_with_client(
     let uri = client.open(abs, language)?;
 
     // Whether the server produced a usable answer rather than an early empty.
-    let mut ready = true;
+    let ready = true;
     let result = match kind {
-        Kind::Symbols => client.request(
-            "textDocument/documentSymbol",
-            json!({"textDocument": {"uri": uri}}),
-        )?,
+        Kind::Symbols => match outline(client, &uri)? {
+            Outline::Ready(tree) => tree,
+            Outline::Unknown { why, health, reply } => {
+                let result = if raw { reply } else { Value::Null };
+                return Ok(unknown_envelope(kind, abs, server, root, &why, health, result));
+            }
+        },
         Kind::Diagnostics => client.wait_diagnostics(&uri, Duration::from_secs(30))?,
         _ => {
             // Resolve the selector to a concrete position. A symbol path is
@@ -353,13 +416,12 @@ pub(crate) fn run_with_client(
                     let text = std::fs::read_to_string(abs).map_err(|e| e.to_string())?;
                     lsp::to_lsp_position(&text, *line, *col)?
                 }
-                Selector::Symbol { path } => {
-                    let tree = client.request(
-                        "textDocument/documentSymbol",
-                        json!({"textDocument": {"uri": uri}}),
-                    )?;
-                    selector::resolve_symbol(&tree, path)?
-                }
+                Selector::Symbol { path } => match outline(client, &uri)? {
+                    Outline::Ready(tree) => selector::resolve_symbol(&tree, path)?,
+                    Outline::Unknown { why, health, .. } => {
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health, Value::Null));
+                    }
+                },
                 Selector::Whole => return Err("this query needs a symbol or position".into()),
             };
             let (method, extra) = match kind {
@@ -389,15 +451,31 @@ pub(crate) fn run_with_client(
             // readiness policy for those indexers; completed TS/JS requests are
             // handled separately below.
             let deadline = std::time::Instant::now() + INDEX_BUDGET;
+            // tsserver and the CSS service answer only once their request has
+            // completed, so an empty reply from an idle one is real. Other
+            // servers without status keep the old rule: empty is never trusted.
+            let trust_idle = matches!(
+                server.command,
+                "typescript-language-server" | "vscode-css-language-server"
+            );
             let answer;
+            let mut confirmed = false;
+            let mut busy_seen = false;
             loop {
+                // A server that was mid-progress when this wait began may answer the
+                // first request just after finishing with an early empty; such an
+                // empty must be confirmed by a second reply (Codex review round 10).
+                if client.progress_outstanding() {
+                    busy_seen = true;
+                }
                 let idle = client.wait_until_idle(Duration::from_secs(2));
-                let attempt = client.request(method, params.clone());
-                let a = match attempt {
+                let a = match client.request(method, params.clone()) {
                     Ok(a) => a,
+                    // An error, as on main, so the daemon drops a server that
+                    // keeps cancelling instead of handing it to the next caller.
                     Err(e) if is_retryable(&e) => {
                         if std::time::Instant::now() >= deadline {
-                            return Err(format!("{e} (server never finished loading)"));
+                            return Err(format!("{e} (no usable answer before the deadline)"));
                         }
                         std::thread::sleep(Duration::from_millis(400));
                         continue;
@@ -405,24 +483,28 @@ pub(crate) fn run_with_client(
                     Err(e) => return Err(e),
                 };
                 let empty = matches!(&a, Value::Null) || a.as_array().is_some_and(|x| x.is_empty());
-                // The TS/JS adapter awaits tsserver's completed semantic
-                // request. No definitions/references is a valid result, not
-                // a cold rust-analyzer indexing signal. Still honor explicit
-                // loading progress and retryable cancellation responses.
-                let completed_empty = idle
-                    && matches!(
-                        server.command,
-                        "typescript-language-server" | "vscode-css-language-server"
-                    );
-                if !empty || completed_empty || std::time::Instant::now() >= deadline {
-                    ready = !empty || completed_empty;
-                    if ready {
-                        client.mark_proven_ready();
-                    }
+                if !empty {
+                    client.mark_proven_ready();
                     answer = a;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                match classify_empty(client, idle, trust_idle, true, deadline, &mut confirmed) {
+                    Empty::Real if std::mem::take(&mut busy_seen)
+                        && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    Empty::Real => {
+                        client.mark_proven_ready();
+                        answer = a;
+                        break;
+                    }
+                    Empty::Unknown { why, health } => {
+                        let raw_empty = if raw { a } else { Value::Null };
+                        return Ok(unknown_envelope(kind, abs, server, root, &why, health, raw_empty));
+                    }
+                    Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
+                }
             }
             answer
         }
@@ -437,11 +519,7 @@ pub(crate) fn run_with_client(
         result
     };
 
-    let empty = match &result {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    };
+
 
     // Compact by default. A caller is an agent paying for every token of this
     // payload, and raw LSP locations carry a full URI plus a four-number range
@@ -451,7 +529,7 @@ pub(crate) fn run_with_client(
     // context and spending it. `--raw` keeps the untouched LSP shape.
     let result = if raw { result } else { compact(&result, root) };
 
-    let mut envelope = json!({
+    let envelope = json!({
         "query": format!("{kind:?}").to_lowercase(),
         "file": abs,
         "server": server.command,
@@ -459,14 +537,185 @@ pub(crate) fn run_with_client(
         "ready": ready,
         "result": result,
     });
-    // An empty answer from a server that never finished indexing is unknown,
-    // not negative. Say so rather than letting a caller treat it as fact.
-    if empty && !ready {
-        envelope["warning"] = json!(
-            "server was still indexing when queried; an empty result here means \"unknown\", not \"none\""
-        );
-    }
+    // Every unknown answer returned early through `unknown_envelope`; what
+    // reaches here is an answer the server finished.
     Ok(envelope)
+}
+
+/// A file's symbol outline, or why it is not known yet.
+pub(crate) enum Outline {
+    Ready(Value),
+    Unknown { why: String, health: Option<Value>, reply: Value },
+}
+
+fn health_json_of(health: &str, message: &str) -> Option<Value> {
+    Some(json!({"health": health, "message": message}))
+}
+
+/// What an empty reply means, judged from what the server said during and
+/// before the request.
+enum Empty {
+    /// The server finished and is healthy: nothing is the answer.
+    Real,
+    /// It finished in a degraded state, or the budget ran out while it worked.
+    Unknown { why: String, health: Option<Value> },
+    /// It is still working: ask again.
+    Retry,
+}
+
+/// Judge an empty reply. Status absorbed while the request ran counts: busy
+/// means retry; finished and healthy means real; finished under a "warning" or
+/// "error" status means unknown with the server's own message, because that
+/// health also covers trouble unrelated to this answer and so proves neither
+/// absence nor a load failure. A server that never reports status is judged by
+/// `$/progress` idleness when `trust_idle`, otherwise it counts as busy until
+/// the deadline, as before status support existed.
+fn classify_empty(
+    client: &Client,
+    idle: bool,
+    trust_idle: bool,
+    position: bool,
+    deadline: std::time::Instant,
+    confirmed: &mut bool,
+) -> Empty {
+    let health = client
+        .health_note()
+        .map(|(h, m)| (h, m.lines().find(|l| !l.trim().is_empty()).unwrap_or(m).trim().to_string()));
+    // Progress outstanding after the reply outranks a cached status: a pooled
+    // client can still hold "quiescent" from the previous query.
+    let health_json = health.as_ref().and_then(|(h, m)| health_json_of(h, m));
+    // Position queries (refs, def, hover) keep main's rule: only a server whose
+    // completed request is authoritative (`trust_idle`) can make "nothing" the
+    // answer. A workspace-wide status cannot prove one query finished: a cached
+    // or late status races the reply (Codex review rounds 5 and 6). Status still
+    // ends the wait early when the server reports degraded health.
+    let busy = client.progress_outstanding()
+        || if position {
+            !(idle && trust_idle)
+        } else {
+            client.reports_busy().unwrap_or(!(idle && trust_idle))
+        };
+    if position && busy {
+        if let (Some(false), Some((h, m))) = (client.reports_busy(), health.as_ref()) {
+            return Empty::Unknown {
+                why: format!(
+                    "the server returned nothing while reporting {h} health, so this is \
+                     unknown, not absent. It says: {m}"
+                ),
+                health: health_json,
+            };
+        }
+    }
+    if !busy {
+        // A status-backed healthy empty is asked again once: a status from before
+        // this request (or one not yet sent) cannot alone make "nothing" the
+        // answer. Servers without status keep their one-shot behaviour.
+        let status_backed = client.reports_busy().is_some();
+        if status_backed && health.is_none() && !*confirmed && std::time::Instant::now() < deadline {
+            *confirmed = true;
+            return Empty::Retry;
+        }
+        return match health {
+            None => Empty::Real,
+            Some((h, m)) => Empty::Unknown {
+                why: format!(
+                    "the server returned nothing while reporting {h} health, so this is \
+                     unknown, not absent. It says: {m}"
+                ),
+                health: health_json,
+            },
+        };
+    }
+    *confirmed = false;
+    if std::time::Instant::now() < deadline {
+        return Empty::Retry;
+    }
+    Empty::Unknown {
+        why: match &health {
+            None => "no usable answer arrived before the deadline, so this is unknown, not \
+                     absent"
+                .into(),
+            Some((h, m)) => format!(
+                "no usable answer arrived before the deadline, so this is unknown, not \
+                 absent. The server's last {h} status says: {m}"
+            ),
+        },
+        health: health_json,
+    }
+}
+
+/// Ask for a file's outline, again while the server is still working on the
+/// workspace.
+///
+/// An empty outline is ambiguous: a comment-only file has none, and a loading
+/// server answers `[]` or null too, which used to surface as "no symbol named X"
+/// for a symbol the file defines (et-project-page `HostAction`, 2026-11-24).
+/// `classify_empty` decides; outlines trust `$/progress` idleness for servers
+/// without status, since an outline needs no workspace index.
+pub(crate) fn outline(client: &mut Client, uri: &str) -> Result<Outline, String> {
+    let deadline = std::time::Instant::now() + INDEX_BUDGET;
+    let mut confirmed = false;
+    let mut first = true;
+    loop {
+        // The first request goes out at once, as on main: a server without
+        // progress reporting must not pay the idle grace for a plain outline.
+        let idle = if std::mem::take(&mut first) {
+            !client.progress_outstanding()
+        } else {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            client.wait_until_idle(left.min(Duration::from_secs(2)))
+        };
+        // A cancelled outline (ContentModified / ServerCancelled) is returned as
+        // the error it is, as on main. Retrying it opened false "no symbol" and
+        // false-empty paths (Codex review rounds 7 and 9).
+        let tree = client.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        )?;
+        // No `mark_proven_ready` here: an outline is syntax-only, so it says
+        // nothing about whether semantic requests (refs, def) are ready yet,
+        // and marking it would skip their idle grace (Codex review round 8).
+        // Only null and [] are empty; any other shape (including a bare symbol
+        // object, which the selector handles) is the server's answer.
+        let empty = tree.is_null() || tree.as_array().is_some_and(|a| a.is_empty());
+        if !empty {
+            return Ok(Outline::Ready(tree));
+        }
+        match classify_empty(client, idle, true, false, deadline, &mut confirmed) {
+            Empty::Real => return Ok(Outline::Ready(tree)),
+            Empty::Unknown { why, health } => {
+                return Ok(Outline::Unknown { why, health, reply: tree })
+            }
+            Empty::Retry => std::thread::sleep(Duration::from_millis(400)),
+        }
+    }
+}
+
+/// The envelope for a query whose answer is not known yet: same shape as a
+/// real answer, `ready: false`, `result: null`, the reason in `warning`, and
+/// the server's last non-ok status in `server_health` when it gave one.
+fn unknown_envelope(
+    kind: Kind,
+    abs: &str,
+    server: &registry::Server,
+    root: &str,
+    why: &str,
+    health: Option<Value>,
+    result: Value,
+) -> Value {
+    let mut envelope = json!({
+        "query": format!("{kind:?}").to_lowercase(),
+        "file": abs,
+        "server": server.command,
+        "root": root,
+        "ready": false,
+        "result": result,
+        "warning": why,
+    });
+    if let Some(h) = health {
+        envelope["server_health"] = h;
+    }
+    envelope
 }
 
 /// Reduce LSP locations to what a caller acts on: a repo-relative path, a
@@ -668,6 +917,92 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         let root = workspace_root(&here.join("src").join("query.rs"));
         assert!(std::path::Path::new(&root).join("Cargo.toml").exists());
+    }
+
+    /// The Easy Terminal layout that sent Rune queries to one crate (2026-11-24), plus
+    /// the manifests a folder walk misreads (Codex review, 2026-11-25). Cargo decides.
+    #[test]
+    fn cargo_crates_resolve_to_the_workspace_cargo_uses() {
+        let tmp = std::env::temp_dir().join(format!("lsp-cargo-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&tmp).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let krate = |rel: &str, extra: &str| {
+            let name = rel.rsplit('/').next().unwrap();
+            write(
+                &format!("{rel}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n{extra}"),
+            );
+            write(&format!("{rel}/src/lib.rs"), "");
+        };
+        write(
+            "Cargo.toml",
+            "[ workspace ]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\n  \"./crates/model\", # standalone\n  \"vendor/\",\n]\n",
+        );
+        krate("crates/core", "");
+        krate("crates/model", "");
+        krate("vendor/dep", "");
+        write("crates/core/src/package.json", "{}");
+        write(
+            "apps/pilot/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/page\"]\n",
+        );
+        krate("apps/pilot/crates/page", "");
+        write("shared/Cargo.toml", "[workspace]\nmembers = [\"../apps/linked\"]\n");
+        krate("apps/linked", "workspace = \"../../shared\"\n");
+        let at = |rel: &str| workspace_root(&root.join(rel).join("src/lib.rs"));
+        let s = |rel: &str| {
+            let p = if rel.is_empty() { root.clone() } else { root.join(rel) };
+            p.to_string_lossy().into_owned()
+        };
+
+        assert_eq!(at("crates/core"), s(""), "a glob member resolves to the outer workspace, past src/package.json");
+        assert_eq!(at("crates/model"), s("crates/model"), "a ./-written exclude stays its own root");
+        assert_eq!(at("vendor/dep"), s("vendor/dep"), "a trailing-slash exclude stays its own root");
+        assert_eq!(at("apps/pilot/crates/page"), s("apps/pilot"), "the nearest [workspace] wins");
+        assert_eq!(at("apps/linked"), s("shared"), "package.workspace points past ancestry");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// A crate inside a workspace folder that the workspace does not list: Cargo
+    /// rejects it, and the crate's own folder is the safe root.
+    #[test]
+    fn a_crate_cargo_rejects_falls_back_to_its_own_folder() {
+        let tmp = std::env::temp_dir().join(format!("lsp-cargo-stray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.join("tools/stray/src")).unwrap();
+        let root = std::fs::canonicalize(&tmp).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(
+            root.join("tools/stray/Cargo.toml"),
+            "[package]\nname = \"stray\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_root(&root.join("tools/stray/src/lib.rs")),
+            root.join("tools/stray").to_string_lossy()
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn a_crate_with_no_workspace_above_it_is_its_own_root() {
+        let root = std::env::temp_dir().join(format!("lsp-cargo-solo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("tool/src")).unwrap();
+        std::fs::write(root.join("tool/Cargo.toml"), "[package]\nname = \"tool\"\n").unwrap();
+        assert_eq!(
+            workspace_root(&root.join("tool/src/main.rs")),
+            root.join("tool").to_string_lossy()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
