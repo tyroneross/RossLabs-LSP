@@ -44,7 +44,7 @@ SCAN_LIMIT = 3000  # directory entries; keeps the hook well under 100 ms
 SCAN_DEPTH = 4
 
 SEARCH_TOOLS = {"rg", "grep", "egrep", "ggrep"}
-SHELL_TOOLS = {"Bash", "shell", "local_shell", "exec_command"}
+SHELL_TOOLS = {"Bash", "shell", "local_shell", "exec_command", "run_command", "run_shell_command"}
 # rg/grep options that consume the following argument.
 VALUE_OPTS = {
     "-e", "--regexp", "-f", "--file", "-g", "--glob", "--iglob", "-t", "--type", "-T",
@@ -180,17 +180,26 @@ def code_only_filter(tool_input: dict) -> bool:
 
 def decide(payload: dict) -> str | None:
     """Return the additionalContext text, or None to stay silent."""
-    tool = payload.get("tool_name")
-    tool_input = payload.get("tool_input") or {}
-    cwd = payload.get("cwd") or os.getcwd()
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else None
+    tool = payload.get("tool_name") or (tool_call.get("name") if tool_call else None)
+    tool_input = payload.get("tool_input")
+    if tool_input is None and tool_call is not None:
+        tool_input = tool_call.get("args")
+    tool_input = tool_input or {}
+    cwd = payload.get("cwd") or (
+        payload["workspacePaths"][0]
+        if isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]
+        else os.getcwd()
+    )
     if not isinstance(tool_input, dict):
         return None
-    if tool == "Grep":
-        pattern, path = tool_input.get("pattern"), tool_input.get("path")
+    if tool in ("Grep", "grep_search"):
+        pattern = tool_input.get("pattern") or tool_input.get("Query")
+        path = tool_input.get("path") or tool_input.get("SearchPath")
         if not code_only_filter(tool_input):
             return None
     elif tool in SHELL_TOOLS:
-        command = tool_input.get("command")
+        command = tool_input.get("command") or tool_input.get("CommandLine")
         if isinstance(command, list):
             command = " ".join(str(c) for c in command)
         if not isinstance(command, str):

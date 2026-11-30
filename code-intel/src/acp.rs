@@ -93,6 +93,12 @@ pub const BUILTINS: &[Builtin] = &[
         bin: "kiro-cli",
         args: &["acp"],
     },
+    Builtin {
+        id: "antigravity",
+        registry_id: None,
+        bin: "agy",
+        args: &["acp"],
+    },
 ];
 
 /// One agent to probe. Built-ins resolve from PATH; tests construct their own.
@@ -1412,7 +1418,11 @@ mod tests {
                         b.id
                     );
                 }
-                None => assert_eq!(b.id, "kiro"),
+                None => assert!(
+                    matches!(b.id, "kiro" | "antigravity"),
+                    "unexpected non-registry builtin: {}",
+                    b.id
+                ),
             }
         }
     }
