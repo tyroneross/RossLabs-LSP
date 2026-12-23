@@ -81,6 +81,9 @@ fn main() {
     stamp_git();
     let mut files = Vec::new();
     collect(Path::new("src"), &mut files);
+    let vocabulary = "../vocabulary/design-tokens/dictionary.json";
+    println!("cargo:rerun-if-changed={vocabulary}");
+    files.push(PathBuf::from(vocabulary));
     files.sort();
     let mut hasher = DefaultHasher::new();
     for file in &files {

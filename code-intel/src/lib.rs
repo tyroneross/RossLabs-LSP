@@ -7,6 +7,7 @@ mod acp;
 mod compat;
 mod daemon;
 mod hooks;
+mod intent;
 mod lsp;
 mod mcp;
 mod query;
@@ -24,6 +25,7 @@ USAGE
   rosslabs-lsp <query> <file>[:<line>:<column> | ::<symbol>]
   rosslabs-lsp def|refs|hover --symbol <name> [--path <root-or-file>]
   rosslabs-lsp route [<question-or-topic>] [--json | --markdown]
+  rosslabs-lsp intent ROOT MAPPING BRIEF [MEASUREMENT]
   rosslabs-lsp mcp
   rosslabs-lsp daemon
   rosslabs-lsp doctor
@@ -91,6 +93,9 @@ pub fn main_entry() {
         })
         .unwrap_or_else(|| "rosslabs-lsp".to_string());
     let args: Vec<String> = process_args.collect();
+    if args.first().is_some_and(|v| v == "intent") {
+        intent::cli(&args[1..]);
+    }
     match run_as(&invoked_as, &args) {
         Ok(out) => println!("{out}"),
         Err(e) => {
