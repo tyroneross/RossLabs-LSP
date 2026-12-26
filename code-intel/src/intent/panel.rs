@@ -77,6 +77,15 @@ fn expected<'a>(
                 format!("wrong source or binding for {kind}"),
             ));
         }
+    } else if kind == "shortcut.open" && source == "app" {
+        // A mapped component can reuse its existing shortcut. Never accept an
+        // app-sourced chord from the brief without a matching app binding.
+        if field(target, "shortcut")? != field(check, "expected")? {
+            return Err(Problem(
+                "shortcut_conflict",
+                "check the app shortcut mapping".into(),
+            ));
+        }
     } else if source != "designer" {
         return Err(Problem("unmapped", format!("no contract for {kind}")));
     }
@@ -162,11 +171,11 @@ pub(super) fn validate(
     };
     if !checks
         .iter()
-        .any(|c| c["kind"] == "shortcut.open" && c["source"] == "request")
+        .any(|c| c["kind"] == "shortcut.open" && (c["source"] == "request" || c["source"] == "app"))
     {
         return Err(Problem(
             "missing_check",
-            "missing requested shortcut.open".into(),
+            "missing requested or mapped shortcut.open".into(),
         ));
     }
     let tokens = snapshot.json(field(map, "tokens")?)?;

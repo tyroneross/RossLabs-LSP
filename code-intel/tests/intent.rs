@@ -551,3 +551,27 @@ fn focus_origin_and_external_styles_are_part_of_the_probe() {
     m["target"] = json!("macos");
     assert_eq!(f.run(&m, c, None, 2)["issue"], "invalid_input");
 }
+
+#[test]
+fn app_shortcut_is_authoritative_only_when_bound() {
+    let f = Fixture::new();
+    let (mut m, mut checks) = no_contract("command.palette");
+    checks[0]["source"] = json!("app");
+    let absent = f.run(&m, checks.clone(), None, 2);
+    assert!(absent.get("contract").is_none());
+    m["subjects"]["command.palette"]["shortcut"] = json!("Meta+Shift+k");
+    assert_eq!(
+        f.run(&m, checks.clone(), None, 2)["issue"],
+        "shortcut_conflict"
+    );
+    checks[0]["expected"] = json!("Meta+Shift+k");
+    let before = f.run(&m, checks.clone(), None, 2);
+    assert_eq!(before["contract"]["checks"][0]["source"], "app");
+    let measured = f.run(
+        &m,
+        checks,
+        Some(json!({"probe":before["probe"],"actual":{"shortcut.open":"Meta+Shift+k"}})),
+        0,
+    );
+    assert_eq!(measured["checks"][0]["status"], "match");
+}
