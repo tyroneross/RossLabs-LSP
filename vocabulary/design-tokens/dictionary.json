@@ -1,4 +1,24 @@
 {
-  "color.text.muted": "Secondary, readable text",
-  "color.text.primary": "Primary, readable text"
+  "version": 1,
+  "terms": {
+    "color.text.muted": {
+      "type": "color",
+      "meaning": "Readable secondary text",
+      "use": "Guidance that gives way to entered text",
+      "avoid": "Entered text, disabled controls or keyboard focus",
+      "search": ["placeholder", "hint", "secondary"],
+      "since": 1,
+      "status": "active"
+    },
+    "color.text.primary": {
+      "type": "color",
+      "meaning": "Primary readable text",
+      "use": "Entered text and the main label",
+      "avoid": "Hints and keyboard focus",
+      "search": ["label", "content", "foreground"],
+      "since": 1,
+      "status": "active"
+    }
+  },
+  "aliases": {}
 }

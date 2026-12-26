@@ -34,7 +34,7 @@ impl Fixture {
         self.write("mapping.json", &mapping.to_string());
         self.write(
             "brief.json",
-            &json!({"schema":"rosslabs-designer.design-brief","version":1,"intent_checks":checks})
+            &json!({"schema":"rosslabs-designer.design-brief","version":1,"intent_checks":checks,"goal":"Open the panel"})
                 .to_string(),
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rosslabs-lsp"));
@@ -447,4 +447,107 @@ fn native_receipts_require_the_same_source_and_token_asset() {
         f.run(&map, checks, Some(m), 2)["issue"],
         "stale_measurement"
     );
+}
+
+#[test]
+fn contract_is_planned_once_and_implementation_digests_are_separate() {
+    let f = Fixture::new();
+    let (m, mut checks) = no_contract("command.palette");
+    checks[0]["expected"] = json!("Meta+Shift+k");
+    checks[4]["source"] = json!("request");
+    checks[4]["required"] = json!(true);
+    let before = f.run(&m, checks.clone(), None, 2);
+    let contract = &before["contract"];
+    assert_eq!(contract["schema"], "rosslabs.ui-contract.v1");
+    assert_eq!(contract["inputs"][0], "mapping.json");
+    assert_eq!(contract["checks"][0]["id"], "command.palette.shortcut.open");
+    assert_eq!(contract["checks"][4]["source"], "request");
+    assert!(contract["checks"][0].get("actual").is_none());
+    f.write("panel.html", "changed");
+    let after = f.run(&m, checks.clone(), None, 2);
+    assert_eq!(contract, &after["contract"]);
+    assert_ne!(before["probe"]["identity"], after["probe"]["identity"]);
+    let measured=f.run(&m,checks,Some(json!({"probe":after["probe"],"actual":{"shortcut.open":"Meta+Shift+k","key.escape":"closed"}})),0);
+    assert!(measured.get("contract").is_none());
+}
+
+#[test]
+fn vocabulary_pins_and_shortcut_conflicts_fail_closed() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let (mut m, checks) = no_contract("command.palette");
+    for (version, bytes) in [
+        (
+            0,
+            include_str!("../../vocabulary/design-tokens/history/v0.json"),
+        ),
+        (
+            1,
+            include_str!("../../vocabulary/design-tokens/dictionary.json"),
+        ),
+    ] {
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        m["vocabulary"] = json!({"version":version,"sha256":hash});
+        assert_eq!(
+            f.run(&m, checks.clone(), None, 2)["contract"]["dictionary_sha256"],
+            hash
+        );
+        m["vocabulary"]["sha256"] = json!("wrong");
+        assert_eq!(
+            f.run(&m, checks.clone(), None, 2)["issue"],
+            "vocabulary_mismatch"
+        );
+    }
+    m["vocabulary"]["version"] = json!(2);
+    assert_eq!(
+        f.run(&m, checks.clone(), None, 2)["issue"],
+        "unsupported_vocabulary"
+    );
+    m.as_object_mut().unwrap().remove("vocabulary");
+    m["subjects"]["command.palette"]["shortcut"] = json!("Meta+Shift+k");
+    assert_eq!(f.run(&m, checks, None, 2)["issue"], "shortcut_conflict");
+}
+
+#[test]
+fn unresolved_and_malformed_clauses_cannot_earn_a_plan() {
+    let f = Fixture::new();
+    let (m, c) = no_contract("search.panel");
+    f.write("mapping.json", &m.to_string());
+    for invalid in [json!(["save a draft"]), json!("")] {
+        f.write(
+            "brief.json",
+            &json!({"schema":"rosslabs-designer.design-brief","version":1,
+            "goal":"Open and save","intent_checks":c,"intent_unresolved":invalid})
+            .to_string(),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_rosslabs-lsp"))
+            .current_dir(&f.0)
+            .args(["intent", ".", "mapping.json", "brief.json"])
+            .output()
+            .unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["issue"], "unresolved_intent");
+        assert!(result.get("contract").is_none());
+    }
+}
+
+#[test]
+fn focus_origin_and_external_styles_are_part_of_the_probe() {
+    let f = Fixture::new();
+    let (mut m, c) = no_contract("search.panel");
+    m["subjects"]["search.panel"]["css"] = json!("panel.css");
+    f.write("panel.css", "a{}");
+    let initial = f.run(&m, c.clone(), None, 2);
+    let r = json!({"probe":initial["probe"],"previousFocus":"#other","actual":{"focus.restore":"#other"}});
+    assert_eq!(
+        f.run(&m, c.clone(), Some(r.clone()), 2)["issue"],
+        "wrong_origin"
+    );
+    f.write("panel.css", "b{}");
+    assert_eq!(
+        f.run(&m, c.clone(), Some(r), 2)["issue"],
+        "stale_measurement"
+    );
+    m["target"] = json!("macos");
+    assert_eq!(f.run(&m, c, None, 2)["issue"], "invalid_input");
 }

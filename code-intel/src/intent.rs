@@ -8,6 +8,52 @@ use snapshot::Snapshot;
 use std::{fs, path::Path};
 
 const DICTIONARY: &str = include_str!("../../vocabulary/design-tokens/dictionary.json");
+const LEGACY: &str = include_str!("../../vocabulary/design-tokens/history/v0.json");
+
+fn vocabulary(map: &Value, snapshot: &mut Snapshot) -> Check<()> {
+    let Some(pin) = map.get("vocabulary") else {
+        return Ok(());
+    };
+    let bundle = match pin["version"].as_u64() {
+        Some(0) => LEGACY,
+        Some(1) => DICTIONARY,
+        _ => {
+            return Err(Problem(
+                "unsupported_vocabulary",
+                "select a supported vocabulary version".into(),
+            ))
+        }
+    };
+    let hash = digest(bundle);
+    if pin["sha256"] != hash {
+        return Err(Problem(
+            "vocabulary_mismatch",
+            "verify the vocabulary digest before updating the mapping".into(),
+        ));
+    }
+    snapshot.record["dictionary_sha256"] = json!(hash);
+    Ok(())
+}
+
+fn check_role(map: &Value, role: &str) -> Check<()> {
+    let known = if map["vocabulary"]["version"] == 0 {
+        serde_json::from_str::<Value>(LEGACY)
+            .unwrap()
+            .get(role)
+            .is_some()
+    } else {
+        let registry = serde_json::from_str::<Value>(DICTIONARY).unwrap();
+        registry["terms"][role]["type"] == "color" && registry["terms"][role]["status"] == "active"
+    };
+    if !known {
+        return Err(Problem(
+            "unknown_role",
+            format!("unknown color role {role}"),
+        ));
+    }
+    Ok(())
+}
+
 struct Problem(&'static str, String);
 impl From<&str> for Problem {
     fn from(s: &str) -> Self {
@@ -108,6 +154,7 @@ fn validate(args: &[String], snapshot: &mut Snapshot) -> Check<Value> {
     let map = snapshot.input(&args[1], "mapping_sha256");
     let brief = snapshot.input(&args[2], "brief_sha256");
     let (map, brief) = (map?, brief?);
+    vocabulary(&map, snapshot)?;
     let root = Path::new(&args[0])
         .canonicalize()
         .map_err(|e| Problem("invalid_root", e.to_string()))?;
@@ -117,6 +164,15 @@ fn validate(args: &[String], snapshot: &mut Snapshot) -> Check<Value> {
     if brief["schema"] != "rosslabs-designer.design-brief" || brief["version"] != 1 {
         return Err("expected Designer brief v1".into());
     }
+    if brief
+        .get("intent_unresolved")
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Problem(
+            "unresolved_intent",
+            "resolve outstanding request clauses before acceptance".into(),
+        ));
+    }
     let checks = brief["intent_checks"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -124,7 +180,49 @@ fn validate(args: &[String], snapshot: &mut Snapshot) -> Check<Value> {
     let measurement = args.get(3).map(String::as_str);
     match map.get("format").and_then(Value::as_str) {
         Some("search-panel.v1" | "native-panel.v1") => {
-            return panel::validate(snapshot, &root, &map, checks, measurement)
+            let mut out = panel::validate(snapshot, &root, &map, checks, measurement)?;
+            if measurement.is_none() {
+                // External proof mappings can still be measured, but only an app-owned
+                // mapping can participate in a pinned, checkout-relative contract.
+                if let (Ok(path), Ok(goal)) =
+                    (Path::new(&args[1]).canonicalize(), field(&brief, "goal"))
+                {
+                    if let Ok(name) = path.strip_prefix(&root) {
+                        let target = map.get("target").and_then(Value::as_str).unwrap_or(
+                            if map["format"] == "native-panel.v1" {
+                                "native"
+                            } else {
+                                "web"
+                            },
+                        );
+                        if (map["format"] == "native-panel.v1" && target == "web")
+                            || (map["format"] == "search-panel.v1"
+                                && matches!(target, "native" | "macos" | "mobile"))
+                        {
+                            return Err("target conflicts with panel format".into());
+                        }
+                        let mut inputs = vec![json!(name)];
+                        for path in snapshot.paths() {
+                            if !inputs.contains(path) {
+                                inputs.push(path.clone())
+                            }
+                        }
+                        let mut rows = out["checks"].clone();
+                        for row in rows.as_array_mut().ok_or("missing checks")? {
+                            let obj = row.as_object_mut().ok_or("invalid check")?;
+                            for key in ["actual", "status", "issue", "reason"] {
+                                obj.remove(key);
+                            }
+                        }
+                        out["contract"] = json!({"schema":"rosslabs.ui-contract.v1","target":target,
+                            "goal":goal,"checks":rows,"inputs":inputs,"mapping":name,
+                            "brief_sha256":snapshot.record["brief_sha256"],
+                            "mapping_sha256":snapshot.record["mapping_sha256"],
+                            "dictionary_sha256":snapshot.record["dictionary_sha256"]});
+                    }
+                }
+            }
+            return Ok(out);
         }
         Some(_) => return Err("unsupported mapping format".into()),
         None => {}
@@ -153,10 +251,7 @@ fn validate(args: &[String], snapshot: &mut Snapshot) -> Check<Value> {
         return Err(Problem("unmapped", "unmapped subject".into()));
     }
     discovered?;
-    let dictionary: Value = serde_json::from_str(DICTIONARY).unwrap();
-    if dictionary.get(role).is_none() {
-        return Err(Problem("unknown_role", format!("unknown role {role}")));
-    }
+    check_role(&map, role)?;
     let binding = map["roles"]
         .get(role)
         .ok_or_else(|| Problem("unmapped", "unmapped role".into()))?;

@@ -197,3 +197,7 @@ local evidence only (`--version` and transcript fields) and appends revision
 records for drifted `verified` records; documentation records are never rewritten.
 
 CSS diagnostics use the [VS Code CSS language service](https://github.com/microsoft/vscode-css-languageservice) through the optional [MIT-licensed server distribution](https://github.com/hrsh7th/vscode-langservers-extracted). The document language is preserved for CSS, SCSS and Less. A missing server reports an install hint; it never reports the file as clean. Static diagnostics do not establish that a selector matches your rendered application.
+
+## UI intent
+
+[Resolve a mapped UI contract and compare measurements](contracts/README.md) with the standalone `intent` command.

@@ -1,0 +1,33 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "title":"RossLabs UI expectations",
+  "type":"object",
+  "required":["schema","target","goal","inputs","checks"],
+  "properties":{
+    "schema":{"const":"rosslabs.ui-contract.v1"},
+    "target":{"$ref":"#/$defs/text"},
+    "goal":{"$ref":"#/$defs/text"},
+    "mapping":{"$ref":"#/$defs/text"},
+    "mapping_sha256":{"$ref":"#/$defs/digest"},
+    "dictionary_sha256":{"$ref":"#/$defs/digest"},
+    "brief_sha256":{"$ref":"#/$defs/digest"},
+    "inputs":{"type":"array","minItems":1,"uniqueItems":true,"items":{"$ref":"#/$defs/text"}},
+    "checks":{
+      "type":"array","minItems":1,
+      "contains":{"properties":{"required":{"const":true}}},
+      "items":{"allOf":[{"$ref":"#/$defs/check"},{"not":{"anyOf":[{"required":["status"]},{"required":["actual"]}]}}]}
+    }
+  },
+  "$defs":{
+    "text":{"type":"string","pattern":"\\S"},
+    "digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "check":{
+      "type":"object","required":["subject","kind","source","expected","required"],
+      "properties":{
+        "id":{"$ref":"#/$defs/text"},"subject":{"$ref":"#/$defs/text"},
+        "kind":{"$ref":"#/$defs/text"},"theme":{"$ref":"#/$defs/text"},
+        "source":{"$ref":"#/$defs/text"},"expected":{"not":{"type":"null"}},"required":{"type":"boolean"}
+      }
+    }
+  }
+}

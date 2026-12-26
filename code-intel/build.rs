@@ -84,6 +84,9 @@ fn main() {
     let vocabulary = "../vocabulary/design-tokens/dictionary.json";
     println!("cargo:rerun-if-changed={vocabulary}");
     files.push(PathBuf::from(vocabulary));
+    let previous = "../vocabulary/design-tokens/history/v0.json";
+    println!("cargo:rerun-if-changed={previous}");
+    files.push(PathBuf::from(previous));
     files.sort();
     let mut hasher = DefaultHasher::new();
     for file in &files {

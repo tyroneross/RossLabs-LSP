@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mapped keyboard panels. The host observes behavior; this module owns
 //! contract precedence, expected values, dependency identity and comparison.
-use super::{color, digest, field, read_json, Check, Problem, Snapshot, DICTIONARY};
+use super::{color, digest, field, read_json, Check, Problem, Snapshot};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -56,13 +56,13 @@ fn expected<'a>(
         return Err("invalid requirement level".into());
     }
     if source == "request" {
-        if kind != "shortcut.open" {
+        if !matches!(kind, "shortcut.open" | "key.escape") {
             return Err("unsupported request check".into());
         }
         if rule.is_some_and(|r| r["source"] == "owner" && r["expected"] != check["expected"]) {
             return Err(Problem(
                 "owner_conflict",
-                "requested shortcut conflicts with owner decision".into(),
+                "requested behavior conflicts with owner decision".into(),
             ));
         }
     } else if let Some(rule) = rule {
@@ -82,18 +82,24 @@ fn expected<'a>(
     }
     if kind == "placeholder.color" {
         let role = field(check, "role")?;
-        let dictionary: Value = serde_json::from_str(DICTIONARY).unwrap();
-        if dictionary.get(role).is_none() {
-            return Err(Problem("unknown_role", role.to_owned()));
-        }
+        super::check_role(map, role)?;
         let key = field(&map["roles"][role], "key")?;
         let value = field(&tokens["themes"][field(target, "theme")?], key)?;
         color(value)?;
         return Ok(value);
     }
     let value = field(check, "expected")?;
+    if kind == "shortcut.open"
+        && target.get("shortcut").is_some()
+        && field(target, "shortcut")? != value
+    {
+        return Err(Problem(
+            "shortcut_conflict",
+            "requested shortcut differs from the app mapping, verify active bindings".into(),
+        ));
+    }
     let supported = match kind {
-        "shortcut.open" => matches!(value, "Meta+k" | "Control+k" | "Meta+p"),
+        "shortcut.open" => matches!(value, "Meta+k" | "Control+k" | "Meta+p" | "Meta+Shift+k"),
         "focus.initial" if value == "primary-input" => return field(target, "input"),
         "focus.initial" => target["input"] == value,
         "key.escape" => value == "closed",
@@ -132,6 +138,12 @@ pub(super) fn validate(
     if native {
         // Bind the host's token export to the asset from which it was derived.
         sources.push((map, "tokenSource"));
+    }
+    if target.get("css").is_some() {
+        sources.push((target, "css"));
+    }
+    if target.get("keymap").is_some() {
+        sources.push((target, "keymap"));
     }
     let discovery = snapshot.collect(root, &sources);
     if target.is_null() {
@@ -196,6 +208,7 @@ pub(super) fn validate(
         }
         let mut row = check.clone();
         row["theme"] = json!(theme);
+        row["id"] = json!(format!("{subject}.{kind}"));
         let normalize = |value: &str| {
             if kind == "placeholder.color" {
                 value.to_ascii_lowercase()
@@ -226,6 +239,13 @@ pub(super) fn validate(
                 .as_ref()
                 .and_then(|r| field(r, "previousFocus").ok())
             {
+                let start = probe.get("origin").unwrap_or(&probe["trigger"]);
+                if start != origin {
+                    return Err(Problem(
+                        "wrong_origin",
+                        "capture focus from the planned starting control".into(),
+                    ));
+                }
                 expected = origin.to_owned();
             } else {
                 incomplete |= check["required"] == true;

@@ -1,0 +1,22 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object", "additionalProperties":false, "required":["version","terms","aliases"],
+  "properties":{
+    "version":{"const":1},
+    "aliases":{"type":"object","maxProperties":0},
+    "terms":{
+      "type":"object","minProperties":1,
+      "propertyNames":{"pattern":"^color[.][a-z]+([.][a-z]+)*$"},
+      "additionalProperties":{
+        "type":"object","additionalProperties":false,
+        "required":["type","meaning","use","avoid","search","since","status"],
+        "properties":{
+          "type":{"const":"color"},"status":{"const":"active"},"since":{"const":1},
+          "meaning":{"type":"string","minLength":1},"use":{"type":"string","minLength":1},
+          "avoid":{"type":"string","minLength":1},
+          "search":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","minLength":1}}
+        }
+      }
+    }
+  }
+}
